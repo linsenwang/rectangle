@@ -25,10 +25,18 @@ CapsWriterConfig = {
     -- 必须由 Hammerspoon 启动（而非 pm2 / 登录项），否则 macOS 不给麦克风权限，录音会全程静音
     autoStart     = true,
     clientPython  = "/Users/yangqian/miniconda3/bin/python",
-    clientScript  = "/Users/yangqian/Downloads/local_asr/CapsWriter-Offline/core_client.py",
-    clientWorkDir = "/Users/yangqian/Downloads/local_asr/CapsWriter-Offline",
+    clientScript  = "/Users/yangqian/Downloads/CapsWriter-Offline/core_client.py",
+    clientWorkDir = "/Users/yangqian/Downloads/CapsWriter-Offline",
     clientLog     = "logs/client_stdout.log",  -- 相对 clientWorkDir
     startTimeout  = 45,                        -- 等待客户端就绪的最长秒数
+
+    -- 远程服务端（跑在另一台机器上，通过 pm2 管理）
+    -- 检测到远程端口不可达时自动唤起，无需手动操作
+    remoteHost    = "rmsh",                    -- ~/.ssh/config 里的主机名
+    remoteService = "capswriter-server",       -- 远程 pm2 进程名
+    remoteWorkDir = "/home/yangqian/Downloads/CapsWriter-Offline",
+    remotePort    = 6016,                      -- 远程服务端口
+    remoteTimeout = 120,                       -- 等待远程端口就绪的最长秒数
 }
 
 -- ============================================

@@ -20,6 +20,10 @@ M.config = {
     statusPort    = 6019,          -- 监听 CapsWriter 处理状态回传的 UDP 端口
     pingTimeout   = 1.5,           -- 探测客户端 PING 回包的最长等待（秒）
 
+    -- 聚焦窗口截图（录音结束时抓一张，供 CapsWriter 的视觉后处理使用）
+    screenshotEnabled = capsWriterCfg.screenshotEnabled ~= false,
+    screenshotDir     = capsWriterCfg.screenshotDir or (os.getenv("HOME") .. "/Library/Caches/CapsWriter"),
+
     -- 键盘快捷键配置（按住录音，松开停止）
     keyMods       = {"shift"},     -- 修饰键数组，如 {"shift"}, {"cmd", "alt"}
     keyTrigger    = "right",       -- 触发键名，如 "right", "f5", "space"
@@ -30,10 +34,19 @@ M.config = {
     -- pm2、登录项等 launchd 服务拉起的进程会被系统静音（峰值恒为 0），所以由这里负责启动。
     autoStart     = capsWriterCfg.autoStart ~= false,     -- 未运行时是否自动拉起客户端
     clientPython  = capsWriterCfg.clientPython  or "/Users/yangqian/miniconda3/bin/python",
-    clientScript  = capsWriterCfg.clientScript  or "/Users/yangqian/Downloads/local_asr/CapsWriter-Offline/core_client.py",
-    clientWorkDir = capsWriterCfg.clientWorkDir or "/Users/yangqian/Downloads/local_asr/CapsWriter-Offline",
+    clientScript  = capsWriterCfg.clientScript  or "/Users/yangqian/Downloads/CapsWriter-Offline/core_client.py",
+    clientWorkDir = capsWriterCfg.clientWorkDir or "/Users/yangqian/Downloads/CapsWriter-Offline",
     clientLog     = capsWriterCfg.clientLog     or "logs/client_stdout.log",  -- 相对 clientWorkDir
     startTimeout  = capsWriterCfg.startTimeout  or 45,    -- 等待客户端就绪的最长秒数
+
+    -- 远程服务端自动唤起（服务端在另一台机器上，由 pm2 管理）
+    remoteEnabled  = capsWriterCfg.remoteEnabled ~= false,
+    remoteHost     = capsWriterCfg.remoteHost     or "rmsh",
+    remoteProbeHost = capsWriterCfg.remoteProbeHost or "",  -- nc 探测地址；留空则用客户端 PONG 回来的地址
+    remoteService  = capsWriterCfg.remoteService  or "capswriter-server",
+    remoteWorkDir  = capsWriterCfg.remoteWorkDir  or "/home/yangqian/Downloads/CapsWriter-Offline",
+    remotePort     = capsWriterCfg.remotePort     or 6016,
+    remoteTimeout  = capsWriterCfg.remoteTimeout  or 120,
 }
 
 -- 内部状态
@@ -44,6 +57,13 @@ local statusSocket = nil         -- 接收状态回传的 UDP socket
 local statusRetryTimer = nil     -- 状态端口绑定失败后的重试定时器
 local clientStarting = false     -- 是否已有启动流程在跑（避免并发拉起两个客户端）
 local startPoller = nil          -- 启动后轮询客户端是否就绪的定时器
+local remoteTask = nil           -- 正在执行的远程启动 ssh 任务
+local remoteStarting = false     -- 是否已有远程启动流程在跑
+local remoteChecking = false     -- 是否正在探测远程端口
+local remoteLastOk = 0           -- 上次探测到远程端口可达的时间（复用 10 秒内不再探测）
+local clientServerHost = nil     -- 从客户端 PONG 里学到的服务端地址
+local clientServerPort = nil     -- 从客户端 PONG 里学到的服务端端口
+local shotTask = nil             -- 正在执行的截图任务（持有引用，防止被 GC 回收）
 
 -- 显示提示（顶部贴边、右对齐；同通道新提示自动顶掉旧的，避免重叠）
 local function showAlert(message, timeout)
@@ -81,6 +101,66 @@ local function sendUDP(cmd)
         return false
     end
     return true
+end
+
+-- ========== 聚焦窗口截图 ==========
+-- 录音结束时异步抓一张当前聚焦窗口，写成 PNG + JSON。
+-- 用 hs.task 调 screencapture，避免阻塞 Hammerspoon 主线程；
+-- 客户端按约定读取截图和元数据，读完即删，避免复用到下一次录音。
+local function captureFocusedWindow()
+    if not M.config.screenshotEnabled then return end
+
+    local win = hs.window.focusedWindow()
+    if not win then
+        print("[CapsWriter] 截图跳过：没有聚焦窗口")
+        return
+    end
+
+    local ok, windowId = pcall(function() return win:id() end)
+    if not ok or not windowId then
+        print("[CapsWriter] 截图跳过：拿不到窗口 ID")
+        return
+    end
+
+    local app = win:application()
+    local meta = {
+        app   = app and app:name() or "",
+        title = win:title() or "",
+        ts    = os.time(),
+    }
+
+    local dir      = M.config.screenshotDir
+    local pngPath  = dir .. "/last_shot.png"
+    local jsonPath = dir .. "/last_shot.json"
+
+    -- 目录不存在就建；失败也不影响录音，客户端会回退到自己抓图
+    pcall(function() hs.fs.mkdir(dir) end)
+
+    local started = pcall(function()
+        shotTask = hs.task.new("/usr/sbin/screencapture", function(exitCode)
+            shotTask = nil
+            if exitCode ~= 0 then
+                print("[CapsWriter] 截图失败 | exit=" .. tostring(exitCode))
+                return
+            end
+
+            meta.path = pngPath
+            local fh = io.open(jsonPath, "w")
+            if not fh then
+                print("[CapsWriter] 截图元数据写入失败")
+                return
+            end
+            fh:write(hs.json.encode(meta))
+            fh:close()
+            print(string.format("[CapsWriter] 截图完成 | %s - %s", meta.app, meta.title))
+        end, {"-x", "-o", "-l", tostring(windowId), pngPath})
+        shotTask:start()
+    end)
+
+    if not started then
+        shotTask = nil
+        print("[CapsWriter] 截图任务启动失败")
+    end
 end
 
 -- 处理 CapsWriter 状态报文
@@ -186,7 +266,16 @@ local function checkClientReady(callback)
 
     local ok = pcall(function()
         probe = hs.socket.udp.new(function(data)
-            if data and tostring(data):gsub("%s+$", "") == "PONG" then
+            if not data then return end
+            local msg = tostring(data):gsub("%s+$", "")
+            -- 新客户端会回 "PONG <addr> <port>"，顺手把服务端地址记下来，
+            -- 后面用 nc 探测时就不能再用 ssh 别名了（nc 不读 ~/.ssh/config）
+            if msg:match("^PONG") then
+                local host, port = msg:match("^PONG%s+(%S+)%s+(%d+)")
+                if host then
+                    clientServerHost = host
+                    clientServerPort = tonumber(port) or clientServerPort
+                end
                 finish(true)
             end
         end)
@@ -244,6 +333,143 @@ local function spawnClient()
         M.config.clientPython, M.config.clientScript, logPath)
     hs.execute(cmd)
     print("[CapsWriter] 已拉起客户端: " .. M.config.clientScript .. " >> " .. logPath)
+end
+
+-- ========== 远程服务端唤起 ==========
+-- 服务端跑在另一台机器（默认 rmsh）上，用 pm2 管理。这里通过 ssh 异步执行：
+-- 端口没在监听时才启动/重启，然后在远端轮询端口，直到就绪或超时。
+-- 必须用 hs.task 异步执行，否则 ssh 期间 Hammerspoon 主线程会被卡住。
+local function remoteStartCommand()
+    return string.format(
+        'if ss -lnt | grep -q ":%d "; then echo READY; exit 0; fi; '
+        .. 'pid=$(pm2 pid %s 2>/dev/null | tr -d "[:space:]"); '
+        .. 'if [ "$pid" = "0" ] || [ -z "$pid" ]; then '
+        .. 'pm2 restart %s >/dev/null 2>&1 '
+        .. '|| pm2 start "%s/ecosystem.config.js" --only %s >/dev/null 2>&1; '
+        .. 'else '
+        .. 'pm2 restart %s >/dev/null 2>&1; '
+        .. 'fi; '
+        .. 'for i in $(seq 1 %d); do '
+        .. 'if ss -lnt | grep -q ":%d "; then echo READY; exit 0; fi; '
+        .. 'sleep 1; done; echo TIMEOUT; exit 1',
+        M.config.remotePort,
+        M.config.remoteService,
+        M.config.remoteService, M.config.remoteWorkDir, M.config.remoteService,
+        M.config.remoteService,
+        M.config.remoteTimeout, M.config.remotePort)
+end
+
+-- 唤起远程服务；启动中重复触发只会提示，不会重复 ssh
+local function wakeRemoteServer()
+    if remoteStarting then
+        showAlert("⏳ 远程服务正在启动中…", 2)
+        return
+    end
+
+    remoteStarting = true
+    showAlert("⏳ 远程服务未就绪，正在自动唤起（约 30 秒）…", 3)
+
+    local task
+    local ok, err = pcall(function()
+        task = hs.task.new("/usr/bin/ssh", function(exitCode, stdout, stderr)
+            remoteStarting = false
+            remoteTask = nil
+
+            local out = tostring(stdout or "")
+            if exitCode == 0 and out:find("READY", 1, true) then
+                remoteLastOk = os.time()
+                showAlert("✅ 远程 CapsWriter 服务已就绪", 2)
+                print("[CapsWriter] 远程服务已就绪 | host=" .. M.config.remoteHost)
+                return
+            end
+
+            local detail = tostring(stderr or "")
+            if detail:gsub("%s+", "") == "" then detail = out end
+            detail = detail:gsub("%s+$", "")
+            if #detail > 200 then detail = detail:sub(-200) end
+            showAlert("❌ 远程服务启动失败\n" .. detail, 4)
+            print(string.format("[CapsWriter] 远程服务启动失败 | exit=%s | %s",
+                tostring(exitCode), detail))
+        end, {
+            "-o", "ConnectTimeout=6",
+            "-o", "BatchMode=yes",
+            M.config.remoteHost,
+            remoteStartCommand(),
+        })
+        task:start()
+    end)
+
+    if not ok or not task then
+        remoteStarting = false
+        remoteTask = nil
+        showAlert("❌ 无法执行 ssh: " .. tostring(err), 3)
+        return
+    end
+    remoteTask = task
+end
+
+-- 异步探测远程端口（nc -z），避免网络不通时主线程卡住
+local function checkRemoteServer(callback)
+    -- 优先用客户端 PONG 回来的真实地址；nc 不读 ~/.ssh/config，不能直接传 rmsh
+    local host = clientServerHost
+    if (not host or host == "") and M.config.remoteProbeHost ~= "" then
+        host = M.config.remoteProbeHost
+    end
+    if not host or host == "" then
+        host = M.config.remoteHost
+    end
+    local port = clientServerPort or M.config.remotePort
+
+    local task
+    local ok = pcall(function()
+        task = hs.task.new("/usr/bin/nc", function(exitCode)
+            if exitCode ~= 0 then
+                print(string.format("[CapsWriter] 远程端口不可达 | %s:%s",
+                    tostring(host), tostring(port)))
+            end
+            callback(exitCode == 0)
+        end, {"-z", "-G", "2", tostring(host), tostring(port)})
+        task:start()
+    end)
+    if not ok or not task then
+        callback(false)
+    end
+end
+
+-- 确保远程服务可用：可达就直接返回，不可达则自动唤起
+-- callback(ok)：ok=false 表示当前不可用（已开始后台唤起或正在启动）
+local function ensureRemoteServer(callback)
+    local function report(ok)
+        if callback then callback(ok) end
+    end
+
+    if not M.config.remoteEnabled then
+        report(true)
+        return
+    end
+
+    if remoteStarting or remoteChecking then
+        report(false)
+        return
+    end
+
+    -- 10 秒内已确认可达就不再探测，避免每次按键都起 nc 进程
+    if os.time() - remoteLastOk < 10 then
+        report(true)
+        return
+    end
+
+    remoteChecking = true
+    checkRemoteServer(function(reachable)
+        remoteChecking = false
+        if reachable then
+            remoteLastOk = os.time()
+            report(true)
+            return
+        end
+        report(false)
+        wakeRemoteServer()
+    end)
 end
 
 -- 确保客户端在运行；未运行时自动拉起并轮询等待就绪
@@ -319,11 +545,17 @@ local function startRecording(source)
             end
             return
         end
-        -- 发送失败就不要置 isRecording，否则后续按键会被前面的 if isRecording 吞掉
-        if not sendUDP("START") then return end
-        isRecording = true
-        showAlert("🎙️ 录音开始")
-        print(string.format("[CapsWriter] 录音开始 | source=%s", source))
+        -- 远程服务不可达时先自动唤起，本次不录音（避免录了却无法识别）
+        ensureRemoteServer(function(remoteOk)
+            if mySeq ~= pressSeq then return end
+            if not remoteOk then return end
+
+            -- 发送失败就不要置 isRecording，否则后续按键会被前面的 if isRecording 吞掉
+            if not sendUDP("START") then return end
+            isRecording = true
+            showAlert("🎙️ 录音开始")
+            print(string.format("[CapsWriter] 录音开始 | source=%s", source))
+        end)
     end)
 end
 
@@ -331,6 +563,7 @@ end
 local function stopRecording(source)
     pressSeq = pressSeq + 1                       -- 作废尚未完成的 START
     if isRecording then
+        captureFocusedWindow()                    -- 先抓图，再停止录音
         sendUDP("STOP")
         isRecording = false
         showAlert("🛑 录音结束")
@@ -391,6 +624,9 @@ function M.start()
     -- 客户端没在跑就拉起来（Hammerspoon 启动/重载时各执行一次，用于开机后自动就绪）
     ensureClientRunning(nil)
 
+    -- 远程服务没在跑就自动唤起（Hammerspoon 启动/重载时检查一次）
+    ensureRemoteServer()
+
     if #started > 0 then
         showAlert("🎙️ CapsWriter 监听已启动 | " .. table.concat(started, ", "), 2)
     end
@@ -431,6 +667,9 @@ end
 _G.CapsWriterGamepadStop = function()
     stopRecording("gamepad")
 end
+
+-- 外部唤起远程服务端（也可手动在 Hammerspoon 控制台调用）
+_G.CapsWriterWakeServer = wakeRemoteServer
 
 -- 启用 AppleScript 支持，允许外部程序（如手柄映射工具）调用 Hammerspoon
 local appleScriptResult = hs.allowAppleScript(true)
