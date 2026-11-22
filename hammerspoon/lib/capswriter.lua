@@ -58,6 +58,7 @@ local statusRetryTimer = nil     -- 状态端口绑定失败后的重试定时�
 local clientStarting = false     -- 是否已有启动流程在跑（避免并发拉起两个客户端）
 local startPoller = nil          -- 启动后轮询客户端是否就绪的定时器
 local remoteTask = nil           -- 正在执行的远程启动 ssh 任务
+local remoteProbeTask = nil      -- 正在执行的 nc 探测任务（持有引用，防止被 GC）
 local remoteStarting = false     -- 是否已有远程启动流程在跑
 local remoteChecking = false     -- 是否正在探测远程端口
 local remoteLastOk = 0           -- 上次探测到远程端口可达的时间（复用 10 秒内不再探测）
@@ -420,20 +421,36 @@ local function checkRemoteServer(callback)
     end
     local port = clientServerPort or M.config.remotePort
 
-    local task
+    local done = false
+    local function finish(reachable)
+        if done then return end
+        done = true
+        remoteProbeTask = nil
+        callback(reachable)
+    end
+
     local ok = pcall(function()
-        task = hs.task.new("/usr/bin/nc", function(exitCode)
+        remoteProbeTask = hs.task.new("/usr/bin/nc", function(exitCode)
             if exitCode ~= 0 then
                 print(string.format("[CapsWriter] 远程端口不可达 | %s:%s",
                     tostring(host), tostring(port)))
             end
-            callback(exitCode == 0)
+            finish(exitCode == 0)
         end, {"-z", "-G", "2", tostring(host), tostring(port)})
-        task:start()
+        remoteProbeTask:start()
     end)
-    if not ok or not task then
-        callback(false)
+    if not ok or not remoteProbeTask then
+        finish(false)
+        return
     end
+
+    -- nc 任务偶尔会不回调；超时后强制按不可达处理，避免 remoteChecking 永远卡住
+    hs.timer.doAfter(3, function()
+        if not done then
+            print("[CapsWriter] 远程探测超时，按不可达处理")
+            finish(false)
+        end
+    end)
 end
 
 -- 确保远程服务可用：可达就直接返回，不可达则自动唤起
@@ -515,6 +532,8 @@ local function ensureClientRunning(onResult)
                     clientStarting = false
                     showAlert("✅ CapsWriter 已就绪，可以说话了", 2)
                     print("[CapsWriter] 客户端已就绪")
+                    -- 冷启动时也要等客户端 PONG 回来拿到真实地址后再探测远端
+                    ensureRemoteServer()
                 elseif os.time() > deadline then
                     startPoller:stop()
                     startPoller = nil
@@ -550,6 +569,10 @@ local function startRecording(source)
             if mySeq ~= pressSeq then return end
             if not remoteOk then return end
 
+            -- 开始说话时就抓图：截图本身可能要 0.1–0.9s，
+            -- 放在 START 可以让它和录音/ASR 并行，STOP 时客户端直接预取。
+            captureFocusedWindow()
+
             -- 发送失败就不要置 isRecording，否则后续按键会被前面的 if isRecording 吞掉
             if not sendUDP("START") then return end
             isRecording = true
@@ -563,7 +586,6 @@ end
 local function stopRecording(source)
     pressSeq = pressSeq + 1                       -- 作废尚未完成的 START
     if isRecording then
-        captureFocusedWindow()                    -- 先抓图，再停止录音
         sendUDP("STOP")
         isRecording = false
         showAlert("🛑 录音结束")
@@ -621,11 +643,14 @@ function M.start()
     -- 启动 UDP 状态监听
     startStatusListener()
 
-    -- 客户端没在跑就拉起来（Hammerspoon 启动/重载时各执行一次，用于开机后自动就绪）
-    ensureClientRunning(nil)
-
-    -- 远程服务没在跑就自动唤起（Hammerspoon 启动/重载时检查一次）
-    ensureRemoteServer()
+    -- 客户端没在跑就拉起来；等 PONG 带回服务端地址后再探测远端。
+    -- 否则 Hammerspoon 重载后 clientServerHost 为空，nc 会拿 rmsh 别名去解析，
+    -- 误报“远程端口不可达”并白等一次远程唤醒。
+    ensureClientRunning(function(ready)
+        if ready then
+            ensureRemoteServer()
+        end
+    end)
 
     if #started > 0 then
         showAlert("🎙️ CapsWriter 监听已启动 | " .. table.concat(started, ", "), 2)
