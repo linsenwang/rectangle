@@ -33,6 +33,28 @@ end
 
 local permissionWarned = false
 
+-- 菜单栏隐藏状态会改变真实可用区域，但 hs.screen:frame() 不会立刻跟上
+-- （macOS 要过一阵才刷新 Hammerspoon 里的 NSScreen 值）。如果 WindowProfile
+-- 按旧值重排，窗口会贴着「旧」顶边摆好，等菜单栏收起/展开后就留出一条空带。
+-- 所以设置生效后先让 ScreenFrame 读一次真实可用区域，再触发重排。
+--
+-- 另外，各应用自己缓存的 NSScreen 也可能滞后一轮：菜单栏收起、可用区域
+-- 变大时，应用会先把窗口高度钳在旧值上，等它的屏幕参数刷新后才能长高。
+-- 所以重排做几轮（读实时可用区域 + 按属性重排），让窗口晚一点也能对上。
+local REFLOW_DELAYS = { 0.5, 3, 10 }
+
+local function reflowWindowsAfterMenuBar()
+    if not (WindowProfile and WindowProfile.scheduleReapply) then return end
+    for _, delay in ipairs(REFLOW_DELAYS) do
+        AutoPolicy.async.after(delay, function()
+            if ScreenFrame and ScreenFrame.refresh then
+                ScreenFrame.refresh(true)
+            end
+            WindowProfile.scheduleReapply(0.2)
+        end)
+    end
+end
+
 -- AppleScript 设置会立即生效；defaults 写入需要重新登录
 local function setAutoHide(hide)
     local ok, _, err = hs.osascript.applescript(string.format(
@@ -83,12 +105,23 @@ local function apply(_, reason)
         log(string.format("%s：%s，菜单栏改为 %s", reason,
             external and "外接屏" or "内置屏",
             hide and "Always" or "In Full Screen Only"))
+        -- 应用刷新自己的 NSScreen 需要时间，这段时间窗口可能还被钳在旧高度上；
+        -- 先压住属性记录、延长兜底重排窗口，避免把过渡几何记成布局属性。
+        if WindowProfile and WindowProfile.suppressRecording then
+            WindowProfile.suppressRecording(180)
+        end
+        if ScreenFrame and ScreenFrame.settle then
+            ScreenFrame.settle(180)
+        end
+        reflowWindowsAfterMenuBar()
     end
 end
 
 local policy = AutoPolicy.new({
     name = "MenuBarAutoHide",
-    debounce = 1.5,   -- 屏幕变化去抖（秒）
+    -- 必须早于 WindowProfile 的 1.2 秒重排：菜单栏设置会改变可见区域，
+    -- 晚于它执行会让窗口按旧的顶边摆好、菜单栏再动，从而留出空带
+    debounce = 0.8,   -- 屏幕变化去抖（秒）
     wakeDelay = 3,    -- 唤醒后等显示器重新识别
     apply = apply,
 })

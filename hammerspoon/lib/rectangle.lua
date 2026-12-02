@@ -498,8 +498,13 @@ function detectLayoutModeForFrame(frame, max, win)
         return { type = "maximized" }
     end
 
-    -- 2. 全高判断：先算出来，全高窗口垂直方向必然居中，不能拿垂直居中当判据
-    local isFullHeight = approx(frame.h, area.h, 10) and approx(frame.y, area.y, 10)
+    -- 2. 全高判断：先算出来，全高窗口垂直方向必然居中，不能拿垂直居中当判据。
+    --    另外识别「菜单栏刚收起、应用还没被允许长高」的过渡几何：底边仍贴着
+    --    可用区底边，顶部缺口正好等于高度差（典型值就是菜单栏高度）。
+    local topGap = frame.y - area.y
+    local bottomFlush = approx(frame.y + frame.h, area.y + area.h, 4)
+    local isFullHeight = (approx(frame.h, area.h, 10) and approx(frame.y, area.y, 10))
+        or (topGap > 0 and topGap <= 60 and bottomFlush)
 
     -- 3. 全高窗口先看是不是固定分栏（半屏 / 三分之一）：宽度记成「可用区的几分之几」，
     --    跨屏按同一个分栏宽度重放，比记屏幕像素比例更能适应不同宽度的屏幕
@@ -537,6 +542,14 @@ function detectLayoutModeForFrame(frame, max, win)
            and approx(frame.x + frame.w / 2, area.x + area.w / 2, 20) then
             return { type = "center-two-thirds" }
         end
+
+        -- 全高但没有识别出固定分栏：按屏幕比例记录水平位置和宽度。
+        -- 必须在「居中」之前返回，否则过渡几何（高度差 = 顶部缺口）会被
+        -- 误记成 relH < 1 的居中，之后永远长不回全高。
+        local fullHeight = fullHeightModeFor(frame, max)
+        local wm = widthModeFor(frame, max, win)
+        if wm then fullHeight.widthMode = wm end
+        return fullHeight
     end
 
     -- 4. 居中：水平、垂直都居中，记录可用区相对尺寸

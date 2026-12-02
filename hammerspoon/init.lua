@@ -37,6 +37,7 @@ end
 loadModule("config")          -- 配置、边距、工具函数
 loadModule("alert")           -- 统一弹窗（需早于其它模块加载）
 loadModule("auto_policy")     -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
+loadModule("screen_frame")    -- 修正菜单栏状态切换后 hs.screen:frame() 的滞后
 loadModule("rectangle")       -- 窗口管理核心（半屏/全屏/居中/四角等）
 loadModule("mouse_snap")      -- 鼠标贴边吸附（拖动窗口到边缘）
 loadModule("layout")          -- 布局保存/恢复

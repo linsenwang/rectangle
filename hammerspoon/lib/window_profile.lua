@@ -328,7 +328,7 @@ function WindowProfile.apply(win, mode)
         end
     end
 
-    WindowProfile.suppressUntil = now() + 0.8
+    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + 0.8)
     applyLayoutMode(win, mode, screen)
 
     -- 回读校验：应用/系统可能钳住尺寸（最小/最大尺寸限制），只写一次就当作完成会让
@@ -337,7 +337,7 @@ function WindowProfile.apply(win, mode)
         if not isManaged(win) or dockSlotOf(win) then return end
         local s = win:screen()
         if not s or matchesMode(win, mode, s) then return end
-        WindowProfile.suppressUntil = now() + 0.8
+        WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + 0.8)
         applyLayoutMode(win, mode, s)
     end)
     return true
@@ -444,8 +444,15 @@ end
 function WindowProfile.scheduleReapply(delay)
     local wait = delay or WindowProfile.reapplyDelay
     WindowProfile.pending = true
-    WindowProfile.suppressUntil = now() + wait + (WindowProfile.settleExtra or 1.5)
+    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + wait + (WindowProfile.settleExtra or 1.5))
     WindowProfile.reapplyTimer:start(wait)
+end
+
+-- 延长「不记录布局属性」的时间：菜单栏状态切换后，应用可能还把窗口钳在旧的
+-- 可用高度上（要过一阵才刷新自己的 NSScreen）。这期间录下来的几何是过渡值，
+-- 会把「全高」错记成「居中/自由」，所以先压住，等应用允许窗口长高后再记录。
+function WindowProfile.suppressRecording(seconds)
+    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + (seconds or 0))
 end
 
 -- 全量记录一遍（启动时和兜底轮询用）
@@ -640,9 +647,10 @@ function WindowProfile.init()
         end
     end)
 
-    -- 启动时等窗口稳定后记录一遍
-    hs.timer.doAfter(2, function()
+    -- 启动时等窗口稳定后记录一遍（保留引用，否则可能被 GC 回收）
+    WindowProfile.startupRecordTimer = hs.timer.doAfter(2, function()
         local count = WindowProfile.recordAll()
+        WindowProfile.initialRecorded = now()
         print(string.format("[WindowProfile] 已记录 %d 个窗口的布局属性", count))
     end)
 
