@@ -248,6 +248,8 @@ end
 -- 获取槽位窗口当前应使用的尺寸（宽/高）
 -- saveWindowSize=true  : 始终使用停靠时保存的尺寸
 -- saveWindowSize=false : 优先使用最近一次在屏幕上观察到的尺寸（允许用户调整窗口大小）
+-- 槽位尺寸本身由布局属性（mode）决定：停靠、恢复、换屏时都会按 mode 重算，
+-- 这里只是读取当前应使用的大小，不再单独做尺寸修正。
 function EdgeDock.getSlotSize(slot)
     if not slot or not slot.originalFrame then return 0, 0 end
     if EdgeDock.config.saveWindowSize then
@@ -839,6 +841,10 @@ function EdgeDock.restoreState()
 
                     if targetWin then
                         print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复成功: " .. item.appName .. ", newWinId=" .. tostring(targetWin:id()))
+
+                        -- 使用槽位记录的屏幕，避免启动时小条/窗口被放到错误显示器
+                        local screen = EdgeDock.getSlotScreenFrame(item)
+
                         -- 恢复 originalFrame
                         local frame = hs.geometry.rect(
                             item.originalFrame.x,
@@ -847,17 +853,47 @@ function EdgeDock.restoreState()
                             item.originalFrame.h
                         )
 
-                        -- 不保存大小时，使用窗口当前尺寸（允许用户调整窗口大小）
-                        local effW, effH = frame.w, frame.h
-                        if not EdgeDock.config.saveWindowSize then
-                            local liveFrame = targetWin:frame()
-                            if liveFrame and liveFrame.w > 0 and liveFrame.h > 0 then
-                                effW, effH = liveFrame.w, liveFrame.h
+                        -- 布局属性（mode）才是恢复的权威来源：
+                        --   1. 属性正常：按属性在当前屏幕重算恢复目标（半屏/1/3/全高/相对比例）；
+                        --   2. 属性是历史上被临时小几何污染出来的相对小尺寸：
+                        --      换回可信模式（微信主窗口没有可信模式时用默认的半宽全高）；
+                        --   3. 老状态文件没有属性：按恢复目标识别一次。
+                        local mode = item.mode
+                        if WindowProfile and WindowProfile.isImplausibleMode then
+                            if not mode and WindowProfile.captureDock then
+                                mode = WindowProfile.captureDock(targetWin, frame)
+                            end
+                            if WindowProfile.isImplausibleMode(mode) then
+                                local trusted = WindowProfile.getMode(targetWin)
+                                if not WindowProfile.isTrustedMode(trusted)
+                                    and isWeChatAppName(item.appName)
+                                    and isWeChatMainWindowTitle(item.winTitle) then
+                                    trusted = defaultWeChatDockMode()
+                                end
+                                if WindowProfile.isTrustedMode(trusted) then
+                                    mode = trusted
+                                    print(prefix .. " [RESTORE_STATE]   布局属性由临时小尺寸修正为「"
+                                        .. WindowProfile.describe(mode) .. "」")
+                                end
+                            end
+                            if mode then
+                                local target = layoutFrameFor(mode, screen, targetWin)
+                                if target then frame = target end
+                                -- 属性表与槽位保持一致，后续记录/换屏都从这个属性出发
+                                WindowProfile.tags[targetWin:id()] = mode
                             end
                         end
 
-                        -- 使用槽位记录的屏幕，避免启动时小条/窗口被放到错误显示器
-                        local screen = EdgeDock.getSlotScreenFrame(item)
+                        -- 不保存大小时，允许用户调整后的尺寸生效；但如果实时尺寸比
+                        -- 属性目标小得太多（应用恢复过程中的临时小几何），仍以属性为准
+                        local effW, effH = frame.w, frame.h
+                        if not EdgeDock.config.saveWindowSize then
+                            local liveFrame = targetWin:frame()
+                            if liveFrame and liveFrame.w > 0 and liveFrame.h > 0
+                                and not (liveFrame.w < frame.w * 0.6 and liveFrame.h < frame.h * 0.6) then
+                                effW, effH = liveFrame.w, liveFrame.h
+                            end
+                        end
 
                         -- 获取槽位位置
                         local sx, sy, sw, sh = EdgeDock.getSlotPosition(item.slotIndex, screen)
@@ -877,7 +913,7 @@ function EdgeDock.restoreState()
                             winId = targetWin:id(),
                             winTitle = item.winTitle or targetWin:title() or "",
                             originalFrame = frame,
-                            mode = item.mode,  -- 布局属性：状态文件里有就用它（老状态文件没有则为 nil，之后按 frame 反推一次）
+                            mode = mode,  -- 布局属性：状态文件里有就用它（修正过尺寸时用重新识别的）
                             currentSize = {w = effW, h = effH},  -- 记录当前尺寸（saveWindowSize=false 时使用）
                             appName = item.appName,
                             isShowing = false,
@@ -967,17 +1003,41 @@ function EdgeDock.dockWindow(win, slotIndex, options)
     local app = win:application()
     local frame = win:frame()
 
-    -- 停靠瞬间用「停靠前的真实 frame」记录一次布局属性，之后槽位以它为准；
-    -- 不再拿 slot.originalFrame 反推属性（属性与恢复目标互相引用会一起被换屏残留值污染）
-    local layoutMode = nil
-    if WindowProfile and WindowProfile.captureDock then
-        layoutMode = WindowProfile.captureDock(win, frame)
-    end
-    
     -- 使用窗口自身所在的屏幕（支持多显示器，避免跟随鼠标漂移）
     local winScreenObj = win:screen()
     local screen = winScreenObj and winScreenObj:frame() or EdgeDock.getCurrentScreen()
-    
+
+    -- 停靠瞬间解析布局属性：如果识别到的是应用启动/恢复过程中的临时小几何，
+    -- 而窗口已有可信的历史 mode，就沿用历史 mode 并按它在当前屏幕上重算 frame
+    -- （等同换屏时的比例换算），不会把临时小尺寸记成新属性。
+    local layoutMode = nil
+    if WindowProfile and WindowProfile.resolveDockLayout and winScreenObj then
+        local resolvedMode, resolvedFrame = WindowProfile.resolveDockLayout(win, frame, winScreenObj)
+        layoutMode = resolvedMode
+        if resolvedFrame and (resolvedFrame.w ~= frame.w or resolvedFrame.h ~= frame.h) then
+            setWinFrame(win, resolvedFrame)
+            frame = resolvedFrame
+        end
+    elseif WindowProfile and WindowProfile.captureDock then
+        -- 兼容：没有 resolveDockLayout 时退回旧接口
+        layoutMode = WindowProfile.captureDock(win, frame)
+    end
+
+    -- 第一次停靠、且历史模式本身也不可信时（例如刚重启 Hammerspoon），
+    -- 微信主窗口退回默认停靠布局：按 mode 在当前屏幕算出半宽全高，而不是记下临时小尺寸
+    if layoutMode and WindowProfile and WindowProfile.isImplausibleMode
+        and WindowProfile.isImplausibleMode(layoutMode)
+        and isWeChatAppName(app and app:name())
+        and isWeChatMainWindowTitle(win:title()) then
+        layoutMode = defaultWeChatDockMode()
+        WindowProfile.tags[win:id()] = layoutMode
+        local target = layoutFrameFor(layoutMode, screen, win)
+        if target then
+            setWinFrame(win, target)
+            frame = target
+        end
+    end
+
     -- 获取槽位位置（基于窗口所在屏幕）
     local sx, sy, sw, sh = EdgeDock.getSlotPosition(slotIndex, screen)
     

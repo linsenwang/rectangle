@@ -611,6 +611,36 @@ function findWeChatMainWindow()
 end
 
 -- ============================================
+-- 微信主窗口的默认停靠布局
+-- ============================================
+-- 布局属性（mode）才是窗口几何的权威来源：半屏 / 1/3 / 全高 / 自由 等。
+-- 换屏时都是按 mode 在新屏幕上重算，而不是沿用旧像素值。
+-- 这里只定义一种情况：微信主窗口还没有任何可信 mode（例如首次停靠、历史状态被
+-- 临时几何污染）时，用哪个默认布局。默认取「可用宽度一半 + 全高」，
+-- 也就是以前正常时的尺寸；之后用户拖动/缩放仍会按新的 mode 记录。
+
+local WECHAT_MAIN_TITLES = { ["WeChat"] = true, ["Weixin"] = true, ["微信"] = true }
+
+function isWeChatAppName(name)
+    local lower = string.lower(name or "")
+    return lower == "wechat" or lower == "weixin" or lower == "微信"
+end
+
+-- 仅微信主窗口使用默认停靠布局；聊天/文章/小程序窗口标题不是主标题，保持原样
+function isWeChatMainWindowTitle(title)
+    return title == nil or title == "" or WECHAT_MAIN_TITLES[title] == true
+end
+
+function defaultWeChatDockMode()
+    return {
+        type = "full-height",
+        relX = 0.25,        -- 水平大致居中
+        relW = 0.5,
+        widthMode = { type = "left-half", ratio = 0.5 },  -- 宽度按可用宽度的 1/2 重算
+    }
+end
+
+-- ============================================
 -- 修复：hs.window.focusedWindow() 在切换到 Chrome App/PWA 后返回旧窗口的问题
 -- ============================================
 

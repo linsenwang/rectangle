@@ -124,7 +124,55 @@ local function ensureWindowOnScreen(win)
     end
 end
 
-local function dockWeChatMainWindow(win, targetSlot)
+-- 等窗口 frame 稳定（连续两次采样一致）再继续
+-- 应用刚启动/恢复时窗口尺寸可能还在变化（会短暂出现很小一坨），
+-- 在动画中间记录停靠尺寸会把临时几何写进布局属性。超时则按最后一次几何继续。
+local function whenFrameStable(win, fn, attempts, interval, accept)
+    attempts = attempts or 8
+    interval = interval or 0.2
+    local last = nil
+
+    local function sample(n)
+        if not win then
+            fn(false)
+            return
+        end
+        local okStd, standard = pcall(function() return win:isStandard() end)
+        if not okStd or not standard then
+            fn(false)
+            return
+        end
+        local ok, frame = pcall(function() return win:frame() end)
+        if not ok or not frame then
+            fn(false)
+            return
+        end
+        if last
+            and math.abs(frame.x - last.x) < 1
+            and math.abs(frame.y - last.y) < 1
+            and math.abs(frame.w - last.w) < 1
+            and math.abs(frame.h - last.h) < 1 then
+            -- 尺寸稳定但内容不可信（例如启动中的临时小窗口）：继续等
+            if accept and not accept(frame) and n > 1 then
+                after(interval, function() sample(n - 1) end)
+                return
+            end
+            fn(true)
+            return
+        end
+        last = {x = frame.x, y = frame.y, w = frame.w, h = frame.h}
+        if n <= 1 then
+            fn(true)
+            return
+        end
+        after(interval, function() sample(n - 1) end)
+    end
+
+    sample(attempts)
+end
+
+-- @param onDocked 可选回调：真正停靠完成后调用，参数为是否停靠成功
+local function dockWeChatMainWindow(win, targetSlot, onDocked)
     if not win then return false end
 
     local existingSlot = dockedSlotIndex(win)
@@ -140,9 +188,44 @@ local function dockWeChatMainWindow(win, targetSlot)
         return false
     end
 
-    ensureWindowOnScreen(win)
-    print("[AutoDock] 将 WeChat 主窗口停靠到槽位 " .. targetSlot)
-    EdgeDock.dockWindow(win, targetSlot, {autoPeek = true})
+    local function doDock()
+        -- 等待期间窗口可能已被停靠/关闭/替换，重新确认
+        local okStd, standard = false, false
+        if win then okStd, standard = pcall(function() return win:isStandard() end) end
+        if not okStd or not standard then
+            if onDocked then onDocked(false) end
+            return
+        end
+        if dockedSlotIndex(win) then
+            if onDocked then onDocked(false) end
+            return
+        end
+        if not prepareTargetSlot(targetSlot) then
+            print("[AutoDock] 槽位 " .. targetSlot .. " 已被占用，跳过")
+            if onDocked then onDocked(false) end
+            return
+        end
+
+        ensureWindowOnScreen(win)
+        print("[AutoDock] 将 WeChat 主窗口停靠到槽位 " .. targetSlot)
+        local ok = EdgeDock.dockWindow(win, targetSlot, {autoPeek = true})
+        if onDocked then onDocked(ok) end
+    end
+
+    -- 稳定且不是「自由/居中」的异常小比例才停靠；
+    -- 如果一直不可信，最终超时也会继续（后面 resolveDockLayout / 默认 mode 会兜底）
+    local function acceptableFrame(frame)
+        if not (WindowProfile and WindowProfile.isImplausibleMode) then return true end
+        local ok, plausible = pcall(function()
+            local screen = win and win:screen()
+            if not screen then return true end
+            local mode = detectLayoutModeForFrame(frame, screen:frame(), win)
+            return not WindowProfile.isImplausibleMode(mode)
+        end)
+        return not ok or plausible
+    end
+
+    whenFrameStable(win, doDock, 12, 0.2, acceptableFrame)
     return true
 end
 
@@ -193,21 +276,38 @@ local function startDockWhenWeChatMainAppears(targetSlot, showWhenReady, preserv
                     if oldSlot and oldSlot.hideTimer then oldSlot.hideTimer:stop() end
                     EdgeDock.slots[targetSlot] = nil
                 end
-                local docked = dockWeChatMainWindow(mainWin, targetSlot)
-                if docked then
+                local docked = dockWeChatMainWindow(mainWin, targetSlot, function(ok)
+                    if not ok then return end
                     local newSlot = EdgeDock.slots[targetSlot]
-                    if preserved and newSlot then
-                        if preserved.originalFrame then
-                            newSlot.originalFrame = preserved.originalFrame
-                        end
+                    if not newSlot then return end
+
+                    -- 重开后沿用窗口关闭前的布局属性；属性可信时按它在当前屏幕重算
+                    -- 恢复目标，而不是直接沿用可能已经过期的像素 frame
+                    local keepPreserved = preserved
+                        and not (WindowProfile and WindowProfile.isImplausibleMode
+                            and WindowProfile.isImplausibleMode(preserved.mode))
+                    if keepPreserved then
                         if preserved.mode then
                             newSlot.mode = preserved.mode
+                            local screen = EdgeDock.getSlotScreenFrame(newSlot)
+                            local target = layoutFrameFor(preserved.mode, screen, newSlot.win)
+                            if target then
+                                newSlot.originalFrame = target
+                                newSlot.currentSize = {w = target.w, h = target.h}
+                            elseif preserved.originalFrame then
+                                newSlot.originalFrame = preserved.originalFrame
+                            end
+                        elseif preserved.originalFrame then
+                            newSlot.originalFrame = preserved.originalFrame
                         end
                         EdgeDock.saveState()
                     end
                     if showWhenReady and isMouseOverSlot(targetSlot) then
                         EdgeDock.peekWindow(targetSlot)
                     end
+                end)
+                if not docked then
+                    print("[AutoDock] 主窗口已在槽位或槽位被占用，跳过停靠")
                 end
             end)
         elseif waited >= WECHAT_REOPEN_TIMEOUT then

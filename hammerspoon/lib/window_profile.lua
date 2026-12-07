@@ -148,6 +148,89 @@ local function freeMode(frame, screen)
     }
 end
 
+-- ============================================
+-- 布局属性的可信度
+-- ============================================
+-- 语义化的模式（半屏 / 1/3 / 全高 / 四角 ...）本身就和屏幕尺寸绑定，永远可信。
+-- 只有「自由 / 居中」这类按相对比例记录的模式，才可能因为抓到一个临时几何
+-- （应用启动动画、恢复中的小窗口）而变得不可信：宽高都不大、面积小得离谱时，
+-- 它多半不是用户主动设置的，不能让它覆盖上一次的可信模式。
+-- 阈值要能覆盖微信最小窗口 424x444（约 22% x 37%，面积 8%），
+-- 同时不误伤正常的小窗口（如 1/3 宽 x 1/3 高、600x600 等）。
+local IMPLAUSIBLE_MAX_REL_W = 0.55
+local IMPLAUSIBLE_MAX_REL_H = 0.55
+local IMPLAUSIBLE_MAX_REL_AREA = 0.10
+
+local function isRelativeMode(mode)
+    return mode and (mode.type == "free" or mode.type == "center")
+end
+
+function WindowProfile.isImplausibleMode(mode)
+    if not isRelativeMode(mode) then return false end
+    local w = mode.relW or 0
+    local h = mode.relH or 0
+    return w < IMPLAUSIBLE_MAX_REL_W
+        and h < IMPLAUSIBLE_MAX_REL_H
+        and (w * h) < IMPLAUSIBLE_MAX_REL_AREA
+end
+
+function WindowProfile.isTrustedMode(mode)
+    if not mode then return false end
+    if not isRelativeMode(mode) then return true end
+    return not WindowProfile.isImplausibleMode(mode)
+end
+
+-- 解析窗口当前的布局属性，并返回停靠/记录时应使用的 frame
+-- 规则：
+--   1. 手动固定为「自由」的窗口：按当前 frame 重记
+--   2. 当前 frame 识别出的模式可信：用它，frame 不变
+--   3. 识别结果不可信、但窗口已有可信的历史模式：沿用历史模式，并按它在当前屏幕上
+--      重算 frame —— 也就是「记住上一次设置的 mode，换屏/换分辨率按比例重放」
+--   4. 没有可信的历史模式：返回识别结果（调用方可用应用默认模式兜底）
+-- @return mode, frame
+function WindowProfile.resolveDockLayout(win, frame, screen)
+    if not win or not frame or not screen then return nil, frame end
+    local id = win:id()
+    if not id then return nil, frame end
+    local max = screen:frame()
+
+    local existing = WindowProfile.tags[id]
+    if existing and existing.pinned then
+        local mode = freeMode(frame, max)
+        mode.pinned = true
+        WindowProfile.tags[id] = mode
+        WindowProfile.snapshots[id] = {
+            screen = { x = max.x, y = max.y, w = max.w, h = max.h },
+            frame = { x = frame.x, y = frame.y, w = frame.w, h = frame.h },
+        }
+        return mode, frame
+    end
+
+    local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+    local chosen = detected
+    local finalFrame = frame
+    if WindowProfile.isImplausibleMode(detected)
+        and WindowProfile.isTrustedMode(existing) then
+        chosen = existing
+        local target = layoutFrameFor(chosen, max, win)
+        if target then
+            finalFrame = target
+            print(string.format("[WindowProfile] 忽略临时小尺寸 %.0fx%.0f，沿用模式「%s」",
+                frame.w, frame.h, WindowProfile.describe(chosen)))
+        end
+    end
+    WindowProfile.tags[id] = chosen
+
+    -- 快照记录的是「真正采用的几何」，不是被忽略的临时小几何；
+    -- 之后拔掉这块屏幕、按比例换算时不会把临时尺寸当成参考
+    WindowProfile.snapshots[id] = {
+        screen = { x = max.x, y = max.y, w = max.w, h = max.h },
+        frame = { x = finalFrame.x, y = finalFrame.y, w = finalFrame.w, h = finalFrame.h },
+    }
+
+    return chosen, finalFrame
+end
+
 -- 记录窗口当前的屏幕与几何，作为「自由」重排和「屏幕是否变化」判断的依据
 local function snapshot(win)
     local id = win:id()
@@ -200,6 +283,23 @@ local function recordDocked(slot, slotIndex)
     end
 
     local mode = slot.mode or detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+
+    -- 槽位里的恢复目标如果是临时小几何，但窗口已有可信的历史模式，
+    -- 就按历史模式重算恢复目标，而不是把临时尺寸记成新的属性
+    if WindowProfile.isImplausibleMode(mode) and WindowProfile.isTrustedMode(existing) then
+        mode = existing
+        local target = layoutFrameFor(mode, max, win)
+        if target then
+            slot.originalFrame = target
+            slot.currentSize = { w = target.w, h = target.h }
+            WindowProfile.snapshots[id] = {
+                screen = { x = max.x, y = max.y, w = max.w, h = max.h },
+                frame = { x = target.x, y = target.y, w = target.w, h = target.h },
+            }
+        end
+        WindowProfile.dockStateDirty = true
+    end
+
     WindowProfile.tags[id] = mode
     slot.mode = mode
 end
@@ -230,7 +330,12 @@ local function record(win)
         return
     end
 
-    WindowProfile.tags[id] = detectLayoutMode(win) or freeMode(frame, max)
+    local detected = detectLayoutMode(win) or freeMode(frame, max)
+    if WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
+        -- 应用启动/恢复过程中的临时小几何，不要覆盖上一次可信的 mode
+        return
+    end
+    WindowProfile.tags[id] = detected
 end
 
 -- 处理待记录队列：窗口停止变化 0.4s 后统一记录
@@ -377,6 +482,27 @@ function WindowProfile.applyDocked(slot, slotIndex)
 
     local target = layoutFrameFor(mode, targetScreen:frame(), win)
     if not target then return false end
+
+    -- 历史上可能把应用启动时的临时小几何记成了「自由/居中」的小比例。
+    -- 换屏/换分辨率时不能继续按这个小比例重放：
+    --   1. 优先用窗口属性表里可信的模式；
+    --   2. 微信主窗口没有可信模式时，退回默认停靠布局（半宽全高）；
+    -- 然后按新屏幕重新计算，才是「记住 mode + 按比例换算」。
+    if WindowProfile.isImplausibleMode(mode) then
+        local fallback = WindowProfile.isTrustedMode(recorded) and recorded or nil
+        if not fallback and slot.appName and isWeChatAppName(slot.appName)
+            and isWeChatMainWindowTitle(slot.winTitle) then
+            fallback = defaultWeChatDockMode()
+        end
+        if fallback and fallback ~= mode then
+            mode = fallback
+            target = layoutFrameFor(mode, targetScreen:frame(), win) or target
+            WindowProfile.dockStateDirty = true
+            print("[WindowProfile] 槽位「临时小尺寸」属性已替换为「" ..
+                WindowProfile.describe(mode) .. "」")
+        end
+    end
+
     local changed = not sameRect(slot.originalFrame, target)
 
     -- 槽位与窗口属性表保持同一个属性，槽位的那份会被写进状态文件（重启后不必再反推）
@@ -496,20 +622,27 @@ function WindowProfile.captureDock(win, frame)
     local max = screen and screen:frame()
     if not max then return nil end
 
-    WindowProfile.snapshots[id] = {
-        screen = { x = max.x, y = max.y, w = max.w, h = max.h },
-        frame = { x = frame.x, y = frame.y, w = frame.w, h = frame.h },
-    }
-
     local existing = WindowProfile.tags[id]
     local mode
+    local finalFrame = frame
     if existing and existing.pinned then
         -- 被手动固定为「自由」的窗口：只刷新相对几何，不改属性类型
         mode = freeMode(frame, max)
         mode.pinned = true
     else
-        mode = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+        local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+        -- 临时小几何不覆盖已有可信模式；快照也改用模式重算后的几何
+        if WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
+            mode = existing
+            finalFrame = layoutFrameFor(mode, max, win) or frame
+        else
+            mode = detected
+        end
     end
+    WindowProfile.snapshots[id] = {
+        screen = { x = max.x, y = max.y, w = max.w, h = max.h },
+        frame = { x = finalFrame.x, y = finalFrame.y, w = finalFrame.w, h = finalFrame.h },
+    }
     WindowProfile.tags[id] = mode
     return mode
 end
