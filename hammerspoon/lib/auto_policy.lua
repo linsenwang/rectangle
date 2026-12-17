@@ -21,14 +21,38 @@ local timers = {}
 local async = {}
 M.async = async
 
-function async.run(path, args, cb)
-    local task
-    task = hs.task.new(path, function(code, out, err)
-        tasks[task] = nil
+-- 创建、启动、超时和退出共用一次性回调，避免调用者永久停留在 busy 状态。
+function async.run(path, args, cb, timeout)
+    local task, watchdog, finished
+    local function finish(code, out, err)
+        if finished then return end
+        finished = true
+        if task then tasks[task] = nil end
+        async.cancel(watchdog)
+        -- 主动释放回调闭包中的原生对象，避免积压到下次重载。
+        task, watchdog = nil, nil
         cb(code or -1, out or "", err or "")
-    end, args)
+    end
+
+    local created, result = pcall(hs.task.new, path, finish, args)
+    if not created or not result then
+        finish(-1, "", created and ("无法创建任务 " .. path) or tostring(result))
+        return nil
+    end
+    task = result
     tasks[task] = true
-    task:start()
+    local ok, started = pcall(task.start, task)
+    if not ok or not started then
+        finish(-1, "", ok and ("无法启动任务 " .. path) or tostring(started))
+        return nil
+    end
+    if timeout and timeout > 0 and not finished then
+        watchdog = async.after(timeout, function()
+            watchdog = nil
+            pcall(task.terminate, task)
+            finish(-1, "", "任务超时 " .. path)
+        end)
+    end
     return task
 end
 
@@ -118,6 +142,7 @@ end
 --   wakeDelay   系统唤醒后等待秒数，默认 3
 --   poll        可选，额外兜底轮询间隔（秒）
 --   watch       可选，function(policy)，注册其它事件源
+--   onStop      可选，释放 watch 注册的监听器和策略私有资源
 --   watchScreens / watchWake  设为 false 可关闭对应事件源
 --   onLoad      设为 false 可跳过启动时执行
 -- ============================================
@@ -198,6 +223,7 @@ end
 
 function Policy:stop()
     self.started = false
+    if self.onStop then self:onStop() end
     if self.changeTimer then self.changeTimer:stop() end
     if self.screenWatcher then self.screenWatcher:stop() end
     if self.wakeWatcher then self.wakeWatcher:stop() end

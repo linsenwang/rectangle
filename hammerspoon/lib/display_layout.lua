@@ -284,12 +284,12 @@ function DisplayLayoutManager.init()
 end
 
 -- 手动保存布局快捷键 (⌃⌥⇧ D)
-hs.hotkey.bind(mashShift, "d", function()
+Shortcuts.bind("saveDisplay", function()
     DisplayLayoutManager.saveLayout(true)
 end)
 
 -- 手动恢复布局快捷键 (⌃⌥ D)
-hs.hotkey.bind(mash, "d", function()
+Shortcuts.bind("restoreDisplay", function()
     DisplayLayoutManager.restoreLayout()
 end)
 

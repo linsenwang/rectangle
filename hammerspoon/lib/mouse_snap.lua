@@ -14,7 +14,7 @@
 -- 性能要点：
 --   1. 不监听 leftMouseDragged。拖动事件全部交给系统原生处理，
 --      避免每个事件同步穿过 Lua 桥导致掉帧。
---   2. 用 60Hz 定时器轮询鼠标位置和按键，空闲时不读鼠标位置。
+--   2. 左键按下才启动 60Hz 定时器，松开就停。轮询同时兜底漏掉的抬起事件。
 --   3. 拖动过程中只画 hs.canvas 预览，松开鼠标时才真正设置窗口 frame。
 --   4. 窗口 frame 只在需要确认「真的在拖窗口」和「是否到顶」时读取，
 --      并做 80ms 节流。
@@ -37,8 +37,15 @@ local POLL_INTERVAL = 1 / 60
 local preview = nil
 local previewShowing = false
 local pollTimer = nil
-local buttonWasDown = false
+local buttonTap = nil
 local state = nil
+local async = AutoPolicy.async
+local pending = {}
+
+local function cancelPending()
+    for _, timer in ipairs(pending) do async.cancel(timer) end
+    pending = {}
+end
 
 -- ============================================
 -- 基础工具
@@ -226,8 +233,9 @@ local function resetState()
     hidePreview()
 end
 
-local function initDrag(point, now)
-    local win = windowAtPoint(point)
+local function initDrag(point, now, down)
+    -- 拖动缩放手柄时鼠标可能略微落在窗口外，补查按下位置。
+    local win = windowAtPoint(point) or windowAtPoint(down)
     if not win then return nil end
 
     local ok, frame = pcall(function() return win:frame() end)
@@ -308,6 +316,16 @@ local function updatePreview(st, zone, entry)
     end
 end
 
+-- 吸附写入和两次校验都属于本次拖动；新的操作优先。
+local function afterDrag(delay, win, fn)
+    local mode = WindowProfile and WindowProfile.getMode(win)
+    pending[#pending + 1] = async.after(delay, function()
+        if not isEligible(win) then return end
+        if WindowProfile and WindowProfile.getMode(win) ~= mode then return end
+        fn()
+    end)
+end
+
 local function applySnap(win, zone, entry)
     if not isEligible(win) then return end
     local ok, frame = pcall(function() return win:frame() end)
@@ -320,13 +338,12 @@ local function applySnap(win, zone, entry)
     local target = layoutFrameFor(zone, entry.frame, win)
     if not target then return end
 
-    setWinFrame(win, target)
+    setWinFrame(win, target, true)
 
     -- 原生拖动刚结束时，macOS/应用偶尔只接受位置、不接受尺寸。
     -- 稍后回读校验，尺寸不对就补一次（拖动会话可能结束得比较晚，校验两次）。
-    local function verify(delay)
-        hs.timer.doAfter(delay, function()
-            if not isEligible(win) then return end
+    local function verify(delay, retry)
+        afterDrag(delay, win, function()
             local okNow, nowFrame = pcall(function() return win:frame() end)
             if not okNow or not nowFrame then return end
 
@@ -335,12 +352,12 @@ local function applySnap(win, zone, entry)
             local sizeOK = math.abs(nowFrame.w - target.w) <= 4
                        and math.abs(nowFrame.h - target.h) <= 4
             if atTarget and not sizeOK then
-                setWinFrame(win, target)
+                setWinFrame(win, target, true)
             end
+            if retry then verify(0.20, false) end
         end)
     end
-    verify(0.15)
-    verify(0.35)
+    verify(0.15, true)
 end
 
 -- ============================================
@@ -366,66 +383,72 @@ local function resolveZone(st, point, now, forceFrame)
 end
 
 local function finishDrag(st, point)
-    if not st or not st.initialized or st.invalid then return end
+    if not st.initialized or not isEligible(st.win) then return end
 
     -- 鼠标移动很快时可能还没通过节流检查，这里强制读一次最新 frame
     local now = hs.timer.secondsSinceEpoch()
     local frame = getFrame(st, now, true)
     if not frame then return end
 
+    -- 抵达拖动阈值时窗口可能已移动大半段。额外对照上一次快照，
+    -- 让快速拖动和无法吸附的手动缩放也能覆盖换屏前的属性。
+    local moved, resized = frameChanged(st, frame)
+    if WindowProfile then
+        local snap = WindowProfile.snapshots[st.win:id()]
+        local changed = snap and (snap.frame.x ~= frame.x or snap.frame.y ~= frame.y
+            or snap.frame.w ~= frame.w or snap.frame.h ~= frame.h)
+        local nearEdge = math.abs(point.x - frame.x) <= 10 or math.abs(point.x - frame.x - frame.w) <= 10
+            or math.abs(point.y - frame.y - frame.h) <= 10
+        if moved or resized or (changed and (st.titleBarDrag or nearEdge)) then
+            WindowProfile.userChanged(st.win)
+        end
+    end
+    if st.invalid or resized or st.recordOnly then return end
+
     -- 用松手时的实际位置重算区域，避免最后 80ms 内刚好跨过顶部的判定被漏掉
     local zone, entry = resolveZone(st, point, now, false)
     if not zone or not entry then return end
     st.zone, st.entry = zone, entry
 
-    local moved, resized = frameChanged(st, frame)
-    if not st.armed then
-        if resized then return end
-        -- 窗口已经贴顶时拖不动，抓的是标题栏并且当前在顶部区域也算有效拖动
-        if not moved and not (st.titleBarDrag and zone.isTop) then return end
-    elseif resized then
-        return
-    end
+    -- 窗口已经贴顶时拖不动，抓的是标题栏并且当前在顶部区域也算有效拖动
+    if not st.armed and not moved and not (st.titleBarDrag and zone.isTop) then return end
 
     local win = st.win
-    hs.timer.doAfter(APPLY_DELAY, function()
+    afterDrag(APPLY_DELAY, win, function()
         applySnap(win, zone, entry)
     end)
 end
 
-local function poll()
-    local down = hs.eventtap.checkMouseButtons().left == true
-
-    if not down then
-        if buttonWasDown then
-            buttonWasDown = false
-            local st = state
-            local point = hs.mouse.absolutePosition()
-            resetState()
-            finishDrag(st, point)
-        end
-        return
-    end
-
-    -- 空闲时不读鼠标位置，只有按住左键拖动期间才轮询坐标
-    local point = hs.mouse.absolutePosition()
-
-    if not buttonWasDown then
-        buttonWasDown = true
-        hidePreview()
-        state = {
-            down = point,
-            initialized = false,
-            zone = nil,
-            entry = nil,
-            invalid = false,
-        }
-        return
-    end
-
+local function release(point)
     local st = state
-    if not st or st.invalid then return end
+    if not st then return end
+    pollTimer:stop()
+    resetState()
 
+    -- 普通点击不做 AX 查询。快速拖动可能在首次采样前已结束。
+    local dx, dy = point.x - st.down.x, point.y - st.down.y
+    if not st.initialized and (st.invalid or dx * dx + dy * dy < 16) then return end
+    -- 不在鼠标事件回调里同步读取窗口，等系统完成拖动。
+    pending[#pending + 1] = async.after(0, function()
+        if not st.initialized then
+            st = initDrag(point, hs.timer.secondsSinceEpoch(), st.down)
+            if not st then return end
+            st.recordOnly = true
+        end
+        finishDrag(st, point)
+    end)
+end
+
+local function poll()
+    local st = state
+    if not st then return end
+    if not hs.eventtap.checkMouseButtons().left then
+        release(hs.mouse.absolutePosition())
+        return
+    end
+    if st.invalid then return end
+
+    local point = hs.mouse.absolutePosition()
     local now = hs.timer.secondsSinceEpoch()
 
     if not st.initialized then
@@ -433,7 +456,7 @@ local function poll()
         local dy = point.y - st.down.y
         if dx * dx + dy * dy < MIN_DRAG * MIN_DRAG then return end
 
-        local dragState = initDrag(point, now)
+        local dragState = initDrag(point, now, st.down)
         if not dragState then
             st.invalid = true
             return
@@ -471,24 +494,40 @@ end
 -- ============================================
 
 function M.start()
-    if pollTimer then return end
-    ensurePreview()
-    pollTimer = hs.timer.doEvery(POLL_INTERVAL, poll)
+    if M.isRunning() then return end
+    if buttonTap then M.stop() end
+    pollTimer = hs.timer.new(POLL_INTERVAL, poll)
+    local types = hs.eventtap.event.types
+    buttonTap = hs.eventtap.new({types.leftMouseDown, types.leftMouseUp}, function(event)
+        if event:getType() == types.leftMouseDown then
+            cancelPending()
+            resetState()
+            state = { down = event:location() }
+            pollTimer:start()
+        elseif event:getType() == types.leftMouseUp then
+            release(event:location())
+        end
+        return false
+    end)
+    buttonTap:start()
     print("[MouseSnap] 鼠标贴边吸附已启动")
 end
 
 function M.stop()
-    if pollTimer then
-        pollTimer:stop()
-        pollTimer = nil
-    end
-    buttonWasDown = false
+    if buttonTap then buttonTap:stop() end
+    if pollTimer then pollTimer:stop() end
+    buttonTap, pollTimer = nil, nil
+    cancelPending()
     resetState()
     print("[MouseSnap] 鼠标贴边吸附已停止")
 end
 
 function M.isRunning()
-    return pollTimer ~= nil and pollTimer:running()
+    return buttonTap ~= nil and buttonTap:isEnabled()
+end
+
+function M.isDragging(win)
+    return state and state.win and state.win:id() == win:id()
 end
 
 MouseSnap = M

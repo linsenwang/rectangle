@@ -17,23 +17,7 @@ local WECHAT_POLL_INTERVAL = 0.5
 -- 等待微信主窗口重新打开的轮询计时器（同一时间只允许一个）
 local wechatReopenTimer = nil
 
--- hs.timer.doAfter 返回的 timer 如果不保留引用，可能被 Lua GC 回收，回调不会执行。
--- 自动停靠的延迟动作（启动后等待窗口、恢复后延迟贴边）必须保活。
-local oneShotTimers = {}
-local function after(seconds, fn)
-    local timer
-    timer = hs.timer.doAfter(seconds, function()
-        for i = #oneShotTimers, 1, -1 do
-            if oneShotTimers[i] == timer then
-                table.remove(oneShotTimers, i)
-                break
-            end
-        end
-        fn()
-    end)
-    table.insert(oneShotTimers, timer)
-    return timer
-end
+local after = EdgeDock.after
 
 local function isWeChatName(appName)
     local lower = string.lower(appName or "")
@@ -91,8 +75,7 @@ local function prepareTargetSlot(targetSlot)
         end
         -- 窗口还在但并没有处于贴边位置，说明槽位记录过期，直接重新贴边
         print("[AutoDock] 槽位 " .. targetSlot .. " 记录已过期，重新贴边")
-        if slot.hideTimer then slot.hideTimer:stop() end
-        EdgeDock.slots[targetSlot] = nil
+        EdgeDock.setSlot(targetSlot, nil)
         EdgeDock.refreshBars()
         return true
     end
@@ -236,11 +219,15 @@ local function stopWeChatReopenWait()
     end
 end
 
+EdgeDock.stopWeChatReopenWait = stopWeChatReopenWait
+
 -- 通过 LaunchServices 的 reopen 事件重新打开微信主窗口
 -- （等价于点 Dock 图标；应用还在运行但窗口被关掉时，会重新创建主窗口）
 local function reopenWeChatMainWindow()
     print("[AutoDock] 微信没有主窗口，尝试重新打开主窗口")
-    hs.execute("open -b " .. WECHAT_BUNDLE_ID)
+    AutoPolicy.async.run("/usr/bin/open", {"-b", WECHAT_BUNDLE_ID}, function(code)
+        if code ~= 0 then print("[AutoDock] 微信主窗口打开失败，退出码 " .. tostring(code)) end
+    end)
 end
 
 -- 鼠标是否还停在目标槽位上（用于重开后直接滑出窗口）
@@ -272,9 +259,8 @@ local function startDockWhenWeChatMainAppears(targetSlot, showWhenReady, preserv
                 local mainWin = findWeChatMainWindow() or win
                 -- 等待期间保留了原槽位记录，真正停靠前再清掉，避免被当成已占用
                 if preserved then
-                    local oldSlot = EdgeDock.slots[targetSlot]
-                    if oldSlot and oldSlot.hideTimer then oldSlot.hideTimer:stop() end
-                    EdgeDock.slots[targetSlot] = nil
+                    if EdgeDock.slots[targetSlot] ~= preserved.slot then return end
+                    EdgeDock.setSlot(targetSlot, nil)
                 end
                 local docked = dockWeChatMainWindow(mainWin, targetSlot, function(ok)
                     if not ok then return end
@@ -385,7 +371,7 @@ function EdgeDock.recoverSlotWindow(slotIndex)
     if mainWin then
         -- 主窗口其实还在（可能刚被系统恢复）：沿用原槽位的 originalFrame，
         -- 只更新窗口引用后重新隐藏，避免重新停靠时把隐藏坐标记成恢复位置。
-        if slot.hideTimer then slot.hideTimer:stop() end
+        EdgeDock.cancelHide(slot)
         slot.win = mainWin
         slot.winId = mainWin:id()
         slot.winTitle = mainWin:title() or slot.winTitle
@@ -400,11 +386,11 @@ function EdgeDock.recoverSlotWindow(slotIndex)
 
     -- 保存原槽位的恢复目标：重开后的窗口位置可能已经变了，
     -- 不能把临时位置当成 originalFrame。
-    local preserved = { originalFrame = slot.originalFrame, mode = slot.mode }
+    local preserved = { slot = slot, originalFrame = slot.originalFrame, mode = slot.mode }
 
     -- 等待期间保留槽位记录和 originalFrame：窗口可能只是唤醒后暂时取不到，
     -- 立刻清槽会让 bar 消失，恢复超时后也没有入口再重试。
-    if slot.hideTimer then slot.hideTimer:stop() end
+    EdgeDock.cancelHide(slot)
     slot.isShowing = false
     slot.centeredPaused = false
     slot.wasMouseInWindow = false

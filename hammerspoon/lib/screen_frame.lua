@@ -28,22 +28,14 @@ if not originalFrame then
 end
 
 local cache = {}       -- screenId -> {x, y, w, h}（Hammerspoon 全局坐标）
-local cacheAt = 0
+local async = AutoPolicy.async
+local cacheAt = -math.huge
 local querying = false
-local timers = {}
+local pending, retryTimer
+local changeTimers = {}
 
 local function log(msg)
     print("[ScreenFrame] " .. msg)
-end
-
-local function after(seconds, fn)
-    local timer
-    timer = hs.timer.doAfter(seconds, function()
-        timers[timer] = nil
-        fn()
-    end)
-    timers[timer] = true
-    return timer
 end
 
 -- 必须起一个独立的 osascript 进程：hs.osascript.javascript 是在
@@ -61,6 +53,7 @@ for (var i = 0; i < screens.count; i++) {
     var v = s.visibleFrame;
     result.push({
         id: s.deviceDescription.objectForKey("NSScreenNumber").intValue,
+        fullW: f.size.width, fullH: f.size.height,
         left: v.origin.x - f.origin.x,
         top: (f.origin.y + f.size.height) - (v.origin.y + v.size.height),
         w: v.size.width,
@@ -74,57 +67,6 @@ local function sameRect(a, b)
     return a and b and a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
 end
 
--- 刷新可用区域缓存；返回「相对上次是否变化」
-function M.refresh(force)
-    if querying then return false end
-    local now = hs.timer.secondsSinceEpoch()
-    if not force and now - cacheAt < 0.5 then return false end
-
-    querying = true
-    local command = "/usr/bin/osascript -l JavaScript -e '"
-        .. QUERY_JS:gsub("'", "'\\''") .. "'"
-    local out, ok = hs.execute(command)
-    querying = false
-
-    if not ok or type(out) ~= "string" then
-        cache = {}
-        log("查询屏幕可用区域失败")
-        return false
-    end
-
-    local decoded, list = pcall(hs.json.decode, out)
-    if not decoded or type(list) ~= "table" then
-        cache = {}
-        log("解析屏幕可用区域失败")
-        return false
-    end
-
-    local screens = {}
-    for _, screen in ipairs(hs.screen.allScreens()) do
-        screens[screen:id()] = screen
-    end
-
-    local nextCache, changed = {}, false
-    for _, item in ipairs(list) do
-        local screen = screens[item.id]
-        if screen then
-            local full = screen:fullFrame()
-            local rect = {
-                x = full.x + item.left,
-                y = full.y + item.top,
-                w = item.w,
-                h = item.h,
-            }
-            if not sameRect(cache[item.id], rect) then changed = true end
-            nextCache[item.id] = rect
-        end
-    end
-
-    cache = nextCache
-    cacheAt = now
-    return changed
-end
-
 mt.frame = function(self)
     local rect = cache[self:id()]
     if rect then
@@ -135,60 +77,136 @@ end
 
 M.installed = true
 
--- 菜单栏状态刚切换的一段时间：应用可能还没刷新自己的 NSScreen，
--- 窗口会被钳在旧高度上；这段时间里每轮兜底检查都再重排一次，等应用放开。
+-- 只有屏幕 ID、分辨率和当前屏幕列表全部匹配才整体替换缓存。
+-- 查询失败保留已有的可用区域，屏幕构成发生变化时另行清空。
+local function updateCache(out)
+    local list = hs.json.decode(out)
+    local screens = hs.screen.allScreens()
+    if type(list) ~= "table" or #list == 0 or #list ~= #screens then return nil end
+    local byId = {}
+    for _, screen in ipairs(screens) do byId[screen:id()] = screen end
+
+    local nextCache, changed = {}, false
+    for _, item in ipairs(list) do
+        local screen = byId[item.id]
+        if not screen then return nil end
+        byId[item.id] = nil
+        local full = screen:fullFrame()
+        if full.w ~= item.fullW or full.h ~= item.fullH or item.w <= 0 or item.h <= 0 then return nil end
+        local rect = {
+            x = full.x + item.left, y = full.y + item.top,
+            w = item.w, h = item.h,
+        }
+        if not sameRect(cache[item.id], rect) then changed = true end
+        nextCache[item.id] = rect
+    end
+    for id in pairs(cache) do
+        if not nextCache[id] then changed = true end
+    end
+    cache, cacheAt = nextCache, hs.timer.secondsSinceEpoch()
+    return changed
+end
+
+-- pending 同时保存这次查询完成后要做的事。同一轮请求共用一个进程。
+-- 查询中若收到切屏事件，原请求失效，只在旧进程退出后运行最新请求。
+local function query()
+    local request = pending
+    querying = true
+    async.run("/usr/bin/osascript", {"-l", "JavaScript", "-e", QUERY_JS}, function(code, out)
+        querying = false
+        if request ~= pending then
+            if pending then query() end
+            return
+        end
+        pending = nil
+
+        local ok, changed
+        if code == 0 then ok, changed = pcall(updateCache, out) end
+        if not ok or changed == nil then
+            if request.attempt < 2 then
+                retryTimer = async.after(request.attempt + 1, function()
+                    retryTimer = nil
+                    M.refresh(true, request.reason, request.reapply, request.attempt + 1)
+                end)
+            else
+                log("可用区域查询失败，保留上次有效结果")
+            end
+            return
+        end
+        if changed and EdgeDock and EdgeDock.refreshDisplay then
+            EdgeDock.refreshDisplay()
+        end
+        -- 显示器变化时 WindowProfile 自带 1.2 秒去抖，不要把重排提前到菜单栏变化之前。
+        if (changed or request.reapply) and WindowProfile and WindowProfile.initialRecorded
+            and not WindowProfile.pending then
+            log(request.reason .. "：按真实可用区域重排窗口")
+            WindowProfile.scheduleReapply(0.2)
+        end
+    end, 5)
+end
+
+function M.refresh(force, reason, reapply, attempt)
+    if not force and hs.timer.secondsSinceEpoch() - cacheAt < 0.5 then return end
+    async.cancel(retryTimer)
+    retryTimer = nil
+    if pending then
+        pending.reapply = pending.reapply or reapply
+        return
+    end
+    pending = {reason = reason or "刷新", reapply = reapply, attempt = attempt or 0}
+    if not querying then query() end
+end
+
+-- 过渡时每分钟检查，等应用放开窗口高度限制；平稳后每五分钟补查手动设置。
 local settlingUntil = 0
+local function settling()
+    return hs.timer.secondsSinceEpoch() < settlingUntil
+end
+
+local function schedulePoll()
+    async.cancel(M.pollTimer)
+    M.pollTimer = async.after(settling() and 60 or 300, function()
+        M.pollTimer = nil
+        M.refresh(true, "兜底检查", settling())
+        schedulePoll()
+    end)
+end
 
 function M.settle(seconds)
-    local untilTime = hs.timer.secondsSinceEpoch() + (seconds or 0)
-    if untilTime > settlingUntil then
-        settlingUntil = untilTime
-    end
+    settlingUntil = math.max(settlingUntil, hs.timer.secondsSinceEpoch() + seconds)
+    schedulePoll()
 end
 
-local function reflow(reason)
-    if not (WindowProfile and WindowProfile.scheduleReapply) then return end
-    log(reason .. "：按真实可用区域重排窗口")
-    WindowProfile.scheduleReapply(0.2)
-end
-
-local function refreshAndReflow(force, reason)
-    if M.refresh(force) then
-        reflow(reason)
-    end
-end
-
--- 启动时先同步刷新一次，保证后续模块拿到的是当前可用区域
-M.refresh(true)
-
--- WindowProfile 在 screen_frame 之后加载，启动后约 2 秒才开始记录窗口属性。
--- 要等它记录完再压制记录 + 重排，否则会把「还没有属性」的状态压住 3 分钟。
-local function startupReflow(attempt)
-    attempt = attempt or 0
-    if not (WindowProfile and WindowProfile.reapplyTimer) then
-        if attempt < 20 then after(1, function() startupReflow(attempt + 1) end) end
-        return
-    end
-    -- 等到首轮 recordAll 真正落盘（record 是 0.4 秒后统一 flush）
-    local recorded = WindowProfile.initialRecorded
-    if (not recorded or hs.timer.secondsSinceEpoch() < recorded + 1) and attempt < 20 then
-        after(1, function() startupReflow(attempt + 1) end)
-        return
-    end
-    M.refresh(true)
-    if WindowProfile.suppressRecording then
-        WindowProfile.suppressRecording(180)
-    end
+local function beginSettling()
+    if not (WindowProfile and WindowProfile.initialRecorded) then return end
+    WindowProfile.suppressRecording(180)
     M.settle(180)
-    reflow("启动校正")
 end
 
-after(2, function() startupReflow(0) end)
+local function scheduleChange(reason, delays, reapply)
+    pending = nil
+    async.cancel(retryTimer)
+    retryTimer = nil
+    for _, timer in pairs(changeTimers) do async.cancel(timer) end
+    changeTimers = {}
+    for i, delay in ipairs(delays) do
+        changeTimers[i] = async.after(delay, function()
+            changeTimers[i] = nil
+            M.refresh(true, reason, reapply)
+        end)
+    end
+end
+
+-- 部分应用更新 NSScreen 较晚，先刷新缓存再按属性重排，避免在旧高度上反复写窗口。
+function M.menuBarChanged()
+    beginSettling()
+    -- 先争取赶在显示器事件的重排前刷新，再给更新较慢的应用两次机会。
+    scheduleChange("菜单栏变化", {0.2, 3, 10}, true)
+end
 
 M.screenWatcher = hs.screen.watcher.new(function()
-    after(0.4, function()
-        refreshAndReflow(true, "显示器变化")
-    end)
+    cache, cacheAt = {}, -math.huge
+    scheduleChange("显示器变化", {0.4})
 end)
 M.screenWatcher:start()
 
@@ -196,19 +214,22 @@ M.wakeWatcher = hs.caffeinate.watcher.new(function(event)
     if event == hs.caffeinate.watcher.systemDidWake
         or event == hs.caffeinate.watcher.screensDidWake
         or event == hs.caffeinate.watcher.sessionDidBecomeActive then
-        after(1.0, function()
-            refreshAndReflow(true, "唤醒")
-        end)
+        scheduleChange("唤醒", {1})
     end
 end)
 M.wakeWatcher:start()
 
--- 兜底：用户手动改菜单栏/Dock 设置时收不到事件，低频重查一次；
--- 菜单栏切换后的过渡期里即使可用区域没再变化，也继续重排，
--- 直到应用把窗口钳制放开。
-M.pollTimer = hs.timer.doEvery(60, function()
-    local changed = M.refresh(true)
-    if changed or hs.timer.secondsSinceEpoch() < settlingUntil then
-        reflow("兜底检查")
+-- 启动查询完成前使用原生 frame。首轮窗口属性真正记录后再开始过渡保护。
+local function startupReflow(attempt)
+    local recorded = WindowProfile and WindowProfile.initialRecorded
+    if not recorded or hs.timer.secondsSinceEpoch() < recorded + 1 then
+        if attempt < 20 then async.after(1, function() startupReflow(attempt + 1) end) end
+        return
     end
-end)
+    beginSettling()
+    M.refresh(true, "启动校正", true)
+end
+
+M.refresh(true, "启动")
+schedulePoll()
+async.after(2, function() startupReflow(0) end)

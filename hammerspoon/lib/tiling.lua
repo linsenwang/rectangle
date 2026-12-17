@@ -475,20 +475,20 @@ function TileManager.tileCurrent(spacing)
 end
 
 -- 平铺快捷键：当前应用（Ctrl+Opt+Cmd+T）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "t", function()
+Shortcuts.bind("tileApp", function()
     TileManager.tileCurrent()
 end)
 
 -- 平铺快捷键：所有应用（Ctrl+Opt+Cmd+A）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "a", function()
+Shortcuts.bind("tileAll", function()
     TileManager.tileAll()
 end)
 
 -- 恢复平铺快捷键（Ctrl+Opt+Cmd+O）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "o", TileManager.restoreCurrent)
+Shortcuts.bind("untile", TileManager.restoreCurrent)
 
 -- 设置间距快捷键（Ctrl+Opt+Cmd+;）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, ";", function()
+Shortcuts.bind("gap", function()
     local button, text = hs.dialog.textPrompt("设置平铺间距", 
         "输入间距（像素，可以是负数）：", 
         tostring(TileManager.config.spacing), 
@@ -504,7 +504,7 @@ hs.hotkey.bind({"ctrl", "alt", "cmd"}, ";", function()
 end)
 
 -- 切换平铺模式（Ctrl+Opt+Cmd+M）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "m", function()
+Shortcuts.bind("tileMode", function()
     TileManager.cycleMode()
 end)
 
@@ -642,6 +642,6 @@ function TileManager.restoreDevTools()
 end
 
 -- 快捷键：开发工具平铺/恢复 (Ctrl+Opt+Cmd+V)
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "v", function()
+Shortcuts.bind("tileDev", function()
     TileManager.tileDevTools()
 end)

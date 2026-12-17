@@ -5,6 +5,7 @@
 -- ============================================
 
 local M = {}
+local async = AutoPolicy.async
 
 -- 鼠标侧键开关由全局配置 lib/config.lua 的 CapsWriterConfig 控制（没配到就视为开启）
 local capsWriterCfg = _G.CapsWriterConfig or {}
@@ -20,13 +21,13 @@ M.config = {
     statusPort    = 6019,          -- 监听 CapsWriter 处理状态回传的 UDP 端口
     pingTimeout   = 1.5,           -- 探测客户端 PING 回包的最长等待（秒）
 
-    -- 聚焦窗口截图（录音结束时抓一张，供 CapsWriter 的视觉后处理使用）
+    -- 聚焦窗口截图（录音开始时抓一张，供 CapsWriter 的视觉后处理使用）
     screenshotEnabled = capsWriterCfg.screenshotEnabled ~= false,
     screenshotDir     = capsWriterCfg.screenshotDir or (os.getenv("HOME") .. "/Library/Caches/CapsWriter"),
 
     -- 键盘快捷键配置（按住录音，松开停止）
-    keyMods       = {"shift"},     -- 修饰键数组，如 {"shift"}, {"cmd", "alt"}
-    keyTrigger    = "right",       -- 触发键名，如 "right", "f5", "space"
+    keyMods       = Shortcuts.get("dictate").mods,
+    keyTrigger    = Shortcuts.get("dictate").key,
     keyEnabled    = true,          -- 是否启用键盘快捷键
 
     -- 客户端自动拉起（改 lib/config.lua 的 CapsWriterConfig）
@@ -57,14 +58,11 @@ local statusSocket = nil         -- 接收状态回传的 UDP socket
 local statusRetryTimer = nil     -- 状态端口绑定失败后的重试定时器
 local clientStarting = false     -- 是否已有启动流程在跑（避免并发拉起两个客户端）
 local startPoller = nil          -- 启动后轮询客户端是否就绪的定时器
-local remoteTask = nil           -- 正在执行的远程启动 ssh 任务
-local remoteProbeTask = nil      -- 正在执行的 nc 探测任务（持有引用，防止被 GC）
 local remoteStarting = false     -- 是否已有远程启动流程在跑
 local remoteChecking = false     -- 是否正在探测远程端口
 local remoteLastOk = 0           -- 上次探测到远程端口可达的时间（复用 10 秒内不再探测）
 local clientServerHost = nil     -- 从客户端 PONG 里学到的服务端地址
 local clientServerPort = nil     -- 从客户端 PONG 里学到的服务端端口
-local shotTask = nil             -- 正在执行的截图任务（持有引用，防止被 GC 回收）
 
 -- 显示提示（顶部贴边、右对齐；同通道新提示自动顶掉旧的，避免重叠）
 local function showAlert(message, timeout)
@@ -105,7 +103,7 @@ local function sendUDP(cmd)
 end
 
 -- ========== 聚焦窗口截图 ==========
--- 录音结束时异步抓一张当前聚焦窗口，写成 PNG + JSON。
+-- 录音开始时异步抓一张当前聚焦窗口，写成 PNG + JSON。
 -- 用 hs.task 调 screencapture，避免阻塞 Hammerspoon 主线程；
 -- 客户端按约定读取截图和元数据，读完即删，避免复用到下一次录音。
 local function captureFocusedWindow()
@@ -137,31 +135,22 @@ local function captureFocusedWindow()
     -- 目录不存在就建；失败也不影响录音，客户端会回退到自己抓图
     pcall(function() hs.fs.mkdir(dir) end)
 
-    local started = pcall(function()
-        shotTask = hs.task.new("/usr/sbin/screencapture", function(exitCode)
-            shotTask = nil
-            if exitCode ~= 0 then
-                print("[CapsWriter] 截图失败 | exit=" .. tostring(exitCode))
-                return
-            end
+    async.run("/usr/sbin/screencapture", {"-x", "-o", "-l", tostring(windowId), pngPath}, function(exitCode)
+        if exitCode ~= 0 then
+            print("[CapsWriter] 截图失败 | exit=" .. tostring(exitCode))
+            return
+        end
 
-            meta.path = pngPath
-            local fh = io.open(jsonPath, "w")
-            if not fh then
-                print("[CapsWriter] 截图元数据写入失败")
-                return
-            end
-            fh:write(hs.json.encode(meta))
-            fh:close()
-            print(string.format("[CapsWriter] 截图完成 | %s - %s", meta.app, meta.title))
-        end, {"-x", "-o", "-l", tostring(windowId), pngPath})
-        shotTask:start()
-    end)
-
-    if not started then
-        shotTask = nil
-        print("[CapsWriter] 截图任务启动失败")
-    end
+        meta.path = pngPath
+        local fh = io.open(jsonPath, "w")
+        if not fh then
+            print("[CapsWriter] 截图元数据写入失败")
+            return
+        end
+        fh:write(hs.json.encode(meta))
+        fh:close()
+        print("[CapsWriter] 截图完成")
+    end, 10)
 end
 
 -- 处理 CapsWriter 状态报文
@@ -254,11 +243,12 @@ end
 -- 不能只看端口是否被占用——进程卡死时端口还在监听，但不会回包，那才是最常见的故障
 local function checkClientReady(callback)
     local done = false
-    local probe = nil
+    local probe, timeout
 
     local function finish(ready)
         if done then return end
         done = true
+        async.cancel(timeout)
         if probe then
             pcall(function() probe:close() end)
         end
@@ -290,9 +280,7 @@ local function checkClientReady(callback)
         return
     end
 
-    hs.timer.doAfter(M.config.pingTimeout, function()
-        finish(false)
-    end)
+    if not done then timeout = async.after(M.config.pingTimeout, function() finish(false) end) end
 end
 
 -- 杀掉占着控制端口、但已经不再响应 PING 的旧客户端
@@ -370,43 +358,28 @@ local function wakeRemoteServer()
     remoteStarting = true
     showAlert("⏳ 远程服务未就绪，正在自动唤起（约 30 秒）…", 3)
 
-    local task
-    local ok, err = pcall(function()
-        task = hs.task.new("/usr/bin/ssh", function(exitCode, stdout, stderr)
-            remoteStarting = false
-            remoteTask = nil
-
-            local out = tostring(stdout or "")
-            if exitCode == 0 and out:find("READY", 1, true) then
-                remoteLastOk = os.time()
-                showAlert("✅ 远程 CapsWriter 服务已就绪", 2)
-                print("[CapsWriter] 远程服务已就绪 | host=" .. M.config.remoteHost)
-                return
-            end
-
-            local detail = tostring(stderr or "")
-            if detail:gsub("%s+", "") == "" then detail = out end
-            detail = detail:gsub("%s+$", "")
-            if #detail > 200 then detail = detail:sub(-200) end
-            showAlert("❌ 远程服务启动失败\n" .. detail, 4)
-            print(string.format("[CapsWriter] 远程服务启动失败 | exit=%s | %s",
-                tostring(exitCode), detail))
-        end, {
-            "-o", "ConnectTimeout=6",
-            "-o", "BatchMode=yes",
-            M.config.remoteHost,
-            remoteStartCommand(),
-        })
-        task:start()
-    end)
-
-    if not ok or not task then
+    async.run("/usr/bin/ssh", {
+        "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
+        M.config.remoteHost, remoteStartCommand(),
+    }, function(exitCode, stdout, stderr)
         remoteStarting = false
-        remoteTask = nil
-        showAlert("❌ 无法执行 ssh: " .. tostring(err), 3)
-        return
-    end
-    remoteTask = task
+
+        local out = tostring(stdout or "")
+        if exitCode == 0 and out:find("READY", 1, true) then
+            remoteLastOk = os.time()
+            showAlert("✅ 远程 CapsWriter 服务已就绪", 2)
+            print("[CapsWriter] 远程服务已就绪 | host=" .. M.config.remoteHost)
+            return
+        end
+
+        local detail = tostring(stderr or "")
+        if detail:gsub("%s+", "") == "" then detail = out end
+        detail = detail:gsub("%s+$", "")
+        if #detail > 200 then detail = detail:sub(-200) end
+        showAlert("❌ 远程服务启动失败\n" .. detail, 4)
+        print(string.format("[CapsWriter] 远程服务启动失败 | exit=%s | %s",
+            tostring(exitCode), detail))
+    end, M.config.remoteTimeout + 20)
 end
 
 -- 异步探测远程端口（nc -z），避免网络不通时主线程卡住
@@ -421,36 +394,10 @@ local function checkRemoteServer(callback)
     end
     local port = clientServerPort or M.config.remotePort
 
-    local done = false
-    local function finish(reachable)
-        if done then return end
-        done = true
-        remoteProbeTask = nil
-        callback(reachable)
-    end
-
-    local ok = pcall(function()
-        remoteProbeTask = hs.task.new("/usr/bin/nc", function(exitCode)
-            if exitCode ~= 0 then
-                print(string.format("[CapsWriter] 远程端口不可达 | %s:%s",
-                    tostring(host), tostring(port)))
-            end
-            finish(exitCode == 0)
-        end, {"-z", "-G", "2", tostring(host), tostring(port)})
-        remoteProbeTask:start()
-    end)
-    if not ok or not remoteProbeTask then
-        finish(false)
-        return
-    end
-
-    -- nc 任务偶尔会不回调；超时后强制按不可达处理，避免 remoteChecking 永远卡住
-    hs.timer.doAfter(3, function()
-        if not done then
-            print("[CapsWriter] 远程探测超时，按不可达处理")
-            finish(false)
-        end
-    end)
+    async.run("/usr/bin/nc", {"-z", "-G", "2", tostring(host), tostring(port)}, function(code)
+        if code ~= 0 then print("[CapsWriter] 远程端口不可达") end
+        callback(code == 0)
+    end, 3)
 end
 
 -- 确保远程服务可用：可达就直接返回，不可达则自动唤起
@@ -619,7 +566,7 @@ end)
 
 -- ========== 键盘监听器 ==========
 
-M.keyBinding = hs.hotkey.new(M.config.keyMods, M.config.keyTrigger, function()
+M.keyBinding = M.config.keyEnabled and Shortcuts.bind("dictate", function()
     startRecording("keyboard")
 end, function()
     stopRecording("keyboard")

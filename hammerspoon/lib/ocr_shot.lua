@@ -11,10 +11,8 @@ local M = {}
 
 -- 用户配置
 M.config = {
-    hotkey       = {"cmd", "shift"},                                  -- 修饰键
-    key          = "3",                                               -- 触发键
-    -- hotkey       = {"control", "cmd"},                                  -- 修饰键
-    -- key          = "c",                                               -- 触发键
+    hotkey = Shortcuts.get("ocr").mods,
+    key = Shortcuts.get("ocr").key,
     script       = os.getenv("HOME") .. "/Downloads/local_ocr/ocr",   -- 拉框截图 + 识别
     extraArgs    = "--no-notify",                                     -- 提示交给统一弹窗，不再叠系统通知
     autoPaste    = false,                                              -- 识别成功后自动按 ⌘V 粘到当前焦点
@@ -116,7 +114,7 @@ local function captureAndOcr()
     local command = string.format("%s %s --progress-file '%s'",
         M.config.script, M.config.extraArgs, progressPath)
 
-    local task = hs.task.new("/bin/bash", function(exitCode, stdout, stderr)
+    AutoPolicy.async.run("/bin/bash", {"-c", command}, function(exitCode, stdout, stderr)
         running = false
         if poller then
             poller:stop()
@@ -147,7 +145,7 @@ local function captureAndOcr()
 
         if M.config.autoPaste then
             -- 先发 ⌘V 再报结果；剪贴板此时已经被 ocrmd 写好，焦点也稳了
-            hs.timer.doAfter(0.15, function()
+            AutoPolicy.async.after(0.15, function()
                 hs.eventtap.keyStroke({"cmd"}, "v")
                 announce("✅ 已粘贴")
             end)
@@ -157,22 +155,11 @@ local function captureAndOcr()
             -- print(string.format("[OcrShot] 完成 | %d 字符", #out))
             announce(string.format("✅", #out))
         end
-    end, {"-c", command})
-
-    if task then
-        task:start()
-    else
-        running = false
-        if poller then
-            poller:stop()
-            poller = nil
-        end
-        showAlert("❌ 无法启动 " .. M.config.script, 4)
-    end
+    end)
 end
 
 -- ========== 快捷键 ==========
-M.hotkey = hs.hotkey.bind(M.config.hotkey, M.config.key, captureAndOcr)
+M.hotkey = Shortcuts.bind("ocr", captureAndOcr)
 
 -- ========== 公共接口 ==========
 -- 供 hs 命令行 / AppleScript 手动触发：

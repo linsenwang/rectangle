@@ -71,7 +71,7 @@ local function runPm2(args, cb)
     for _, arg in ipairs(args) do
         full[#full + 1] = arg
     end
-    run("/bin/sh", full, cb)
+    run("/bin/sh", full, cb, 30)
 end
 
 -- ============================================
@@ -138,7 +138,7 @@ local function query(cb)
 
         lastError = nil
         cb(firstPad(devices), false)
-    end)
+    end, 5)
 end
 
 -- ============================================
@@ -174,7 +174,7 @@ local function pm2Status(cb)
         if row == "" then return cb(false) end
         local status, pid = row:match("^([^\t]+)\t(%d+)$")
         cb(status, tonumber(pid))
-    end)
+    end, 10)
 end
 
 local function stopXbox(reason)

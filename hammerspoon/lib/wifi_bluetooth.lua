@@ -8,12 +8,12 @@ WifiBluetooth = WifiBluetooth or {}
 
 local config = {
     -- 匹配的 SSID（Lua 模式，按小写比较），例如 ResNet / ResNet-5G / ResNet-2.4G
-    ssidPatterns = { "^resnet" },
+    ssidPatterns = { "^resnet", "^tp%-link_1145$" },
     -- 匹配的有线网络 IPv4 网段（Lua 模式），例如当前路由器分配的 192.168.8.x
     wiredPatterns = { "^192%.168%.8%." },
     delay = 3,                       -- 检测到连接后等待几秒，等网络稳定
     checkOnLoad = true,              -- 加载配置时若已连上目标网络也检查一次
-    wiredPollInterval = 2,           -- 有线网络状态轮询间隔（秒）
+    wiredPollInterval = 300,         -- 补查可能遗漏的网络事件（秒）
     blueutil = "/opt/homebrew/bin/blueutil",
 }
 
@@ -30,16 +30,14 @@ local function ssidMatches(ssid)
     return false
 end
 
+local async = AutoPolicy.async
 local settingsOpened = false
 
 local function openBluetoothSettings()
     if settingsOpened then return end
     settingsOpened = true
-    hs.execute('open "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"')
-end
-
-local function runBlueutil(args)
-    return hs.execute(config.blueutil .. " " .. args .. " 2>&1")
+    async.run("/usr/bin/open", {"x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"},
+        function() end, 5)
 end
 
 local function isPermissionError(out)
@@ -47,48 +45,32 @@ local function isPermissionError(out)
     return out:find("bluetooth api", 1, true) ~= nil or out:find("access", 1, true) ~= nil
 end
 
--- 返回 true/false；失败时返回 nil 和错误类型
-local function bluetoothPowered()
-    local out, ok = runBlueutil("--power")
-    if not ok then
-        if isPermissionError(out) then
-            log("Hammerspoon 没有蓝牙访问权限：" .. string.gsub(out, "%s+$", ""))
-            return nil, "permission"
-        end
-        log("读取蓝牙状态失败：" .. string.gsub(out, "%s+$", ""))
-        return nil, "error"
-    end
-    return out:gsub("%s+", "") == "1"
-end
-
-local function enableBluetooth(ssid)
-    local powered, err = bluetoothPowered()
-    if powered == nil then
-        if err == "permission" then
-            notify("自动蓝牙未执行", "请在 系统设置 > 隐私与安全性 > 蓝牙 中允许 Hammerspoon")
-            openBluetoothSettings()
-        else
-            notify("自动蓝牙未执行", "读取蓝牙状态失败，请确认已安装 blueutil")
-        end
-        return
-    end
-    if powered then
-        log("已连接 " .. ssid .. "，蓝牙已开启，无需操作")
-        return
-    end
-
-    local out, ok = runBlueutil("-p 1")
-    if ok then
-        log("已连接 " .. ssid .. "，蓝牙已打开")
-        notify("已连接 " .. ssid, "蓝牙已自动打开")
-    elseif isPermissionError(out) then
-        log("打开蓝牙失败：没有蓝牙访问权限")
+local function reportError(action, detail)
+    if isPermissionError(detail) then
         notify("自动蓝牙未执行", "请在 系统设置 > 隐私与安全性 > 蓝牙 中允许 Hammerspoon")
         openBluetoothSettings()
     else
-        log("打开蓝牙失败：" .. string.gsub(out or "", "%s+$", ""))
-        notify("打开蓝牙失败", "请手动检查蓝牙状态")
+        notify(action .. "蓝牙失败", "请检查 blueutil 和蓝牙状态")
     end
+end
+
+local function enableBluetooth(label, stillConnected)
+    async.run(config.blueutil, {"--power"}, function(code, out, err)
+        if not stillConnected() then return end
+        local power = out:match("^%s*([01])%s*$")
+        if code ~= 0 or not power then
+            reportError("读取", out .. err)
+            return
+        end
+        if power == "1" then return end
+        async.run(config.blueutil, {"-p", "1"}, function(status, result, errorText)
+            if status == 0 then
+                notify("已连接 " .. label, "蓝牙已自动打开")
+            else
+                reportError("打开", result .. errorText)
+            end
+        end, 8)
+    end, 5)
 end
 
 local function currentSSID()
@@ -145,7 +127,7 @@ local function checkAndEnable(label, stillConnected)
     pendingTimer = AutoPolicy.async.after(config.delay, function()
         pendingTimer = nil
         if stillConnected() then
-            enableBluetooth(label)
+            enableBluetooth(label, stillConnected)
         else
             log("等待期间已离开 " .. label .. "，跳过")
         end
@@ -206,8 +188,20 @@ if WifiBluetooth.wiredTimer then
     WifiBluetooth.wiredTimer:stop()
 end
 
-WifiBluetooth.wiredTimer = hs.timer.new(config.wiredPollInterval, handleWiredChange)
-WifiBluetooth.wiredTimer:start()
+-- 一次插拔通常同时改变 Link 和 IPv4，合并连续通知。
+if WifiBluetooth.wiredStore then WifiBluetooth.wiredStore:stop() end
+if WifiBluetooth.wiredDebounce then WifiBluetooth.wiredDebounce:stop() end
+WifiBluetooth.wiredDebounce = hs.timer.delayed.new(0.5, handleWiredChange)
+local watching, store = pcall(function()
+    return hs.network.configuration.open()
+        :monitorKeys({"State:/Network/Interface/[^/]+/Link", "State:/Network/Interface/[^/]+/IPv4"}, true)
+        :setCallback(function() WifiBluetooth.wiredDebounce:start() end)
+        :start()
+end)
+WifiBluetooth.wiredStore = watching and store or nil
+if not WifiBluetooth.wiredStore then log("网络事件监听不可用，切换到轮询") end
+WifiBluetooth.wiredTimer = hs.timer.doEvery(WifiBluetooth.wiredStore and config.wiredPollInterval or 5,
+    handleWiredChange)
 
 if config.checkOnLoad then
     if ssidMatches(lastSSID) then

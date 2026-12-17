@@ -123,14 +123,14 @@ function LayoutManager.restore(name)
 end
 
 -- 保存/恢复布局快捷键
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "s", function()
+Shortcuts.bind("save", function()
     local button, name = hs.dialog.textPrompt("保存布局", "名称:", "work", "保存", "取消")
     if button == "保存" and name ~= "" then
         LayoutManager.save(name)
     end
 end)
 
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "r", function()
+Shortcuts.bind("restore", function()
     local button, name = hs.dialog.textPrompt("恢复布局", "名称:", "work", "恢复", "取消")
     if button == "恢复" and name ~= "" then
         LayoutManager.restore(name)

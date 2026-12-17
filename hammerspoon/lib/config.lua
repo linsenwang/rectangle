@@ -17,9 +17,10 @@ EDGEDOCK_STATE_FILE = CONFIG_PATH .. "edge_dock_state.json"
 -- ============================================
 
 CapsWriterConfig = {
+    screenshotEnabled = true,   -- 录音开始时截取聚焦窗口，供远端校对术语
     mouseEnabled = false,  -- 鼠标侧键开关，默认关闭
                            -- true  = 按住侧键录音、松开停止
-                           -- false = 不监听侧键，只保留键盘快捷键（⇧→），侧键恢复系统的前进/后退
+                           -- false = 不监听侧键，只保留键盘快捷键（见 shortcuts.lua），侧键恢复系统的前进/后退
 
     -- 客户端自动拉起
     -- 必须由 Hammerspoon 启动（而非 pm2 / 登录项），否则 macOS 不给麦克风权限，录音会全程静音
@@ -265,6 +266,7 @@ DisplayLayoutConfig = {
 
 NotificationWatchConfig = {
     enabled = true,              -- 是否启用监听
+    appNames = {"QQ"},           -- 仅允许这些应用的通知触发签到，按横幅开头的应用名匹配
     keywords = {"签到"},          -- 通知文本命中任一关键词即触发（应用名/标题/副标题/正文都会匹配）
     command = "/Users/yangqian/Downloads/unified_export/rollcall/rollcall_checkin.sh",
     -- 执行 command 前补进 PATH 的目录（冒号分隔）；Hammerspoon 继承的是 launchd 的
@@ -293,7 +295,7 @@ VerificationCodeConfig = {
     autoPaste = true,     -- 复制后直接按 Cmd+V 粘贴到前台应用（false 则只复制）
     pasteDelay = 0,     -- 自动粘贴前等待的秒数（等剪贴板写入、横幅事件结束）
     -- 只在焦点是输入框时粘贴，避免把验证码打进密码框、按钮等位置
-    pasteOnlyInTextFields = false,
+    pasteOnlyInTextFields = true,
 }
 
 -- ============================================
@@ -848,10 +850,15 @@ end
 -- 这样显示器变化后可以按属性重排（见 lib/window_profile.lua）
 local rawSetWinFrame = setWinFrame
 
-function setWinFrame(win, rect)
+function setWinFrame(win, rect, userAction)
     rawSetWinFrame(win, rect)
     if WindowProfile and WindowProfile.touch then
-        WindowProfile.touch(win)
+        -- 快捷键同步调用；鼠标吸附异步执行，显式传入 userAction。
+        if WindowProfile.userChanged and (userAction or (Shortcuts and Shortcuts.inCallback)) then
+            WindowProfile.userChanged(win)
+        else
+            WindowProfile.touch(win)
+        end
     end
 end
 

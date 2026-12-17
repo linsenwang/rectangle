@@ -13,7 +13,7 @@ pcall(function() require("hs.ipc") end)
 hs.console.maxOutputHistory(10000)
 
 -- ============================================
--- 语法预检：加载前用 luac -p 扫一遍，有错就弹窗给出 文件:行号
+-- 语法预检：用当前 Lua 解析所有配置文件，有错就弹窗给出 文件:行号
 -- ============================================
 local Preflight = require("preflight")
 local problems = Preflight.check()
@@ -35,6 +35,7 @@ end
 
 -- 按依赖顺序加载模块
 loadModule("config")          -- 配置、边距、工具函数
+loadModule("shortcuts")       -- 统一声明快捷键，检查冲突并生成帮助
 loadModule("alert")           -- 统一弹窗（需早于其它模块加载）
 loadModule("auto_policy")     -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
 loadModule("screen_frame")    -- 修正菜单栏状态切换后 hs.screen:frame() 的滞后
@@ -60,53 +61,12 @@ loadModule("ocr_shot")        -- 截图 OCR 成 Markdown(LaTeX) (⇧⌘3)
 loadModule("ordered_paste")   -- 剪贴板多图按顺序逐张粘贴 (⌃⌥⌘P)
 loadModule("keyboard_lock")   -- 键盘锁：Ctrl+L 启停锁定
 
-for _, failure in ipairs(loadFailures) do
-    problems[#problems + 1] = failure
-end
-Preflight.report(problems)
-
--- 控制台里用 ReloadChecked() 重载：语法有问题就弹窗，不重载
-_G.ReloadChecked = function()
-    local errors = Preflight.check()
-    if #errors > 0 then
-        Preflight.report(errors)
-        return
-    end
-    hs.reload()
-end
-
--- ============================================
--- 启动提示
--- ============================================
-
-notify("Rectangle 风格管理器已加载", "Ctrl+Option + 方向键/字母")
-print("[RectangleHammerspoon] 配置已加载")
-
--- ============================================
--- Shottr 截图快捷键接管 (解决快捷键冲突)
--- ============================================
--- 使用 ⌃⌘C 触发 Shottr 区域截图
--- hs.hotkey.bind({"ctrl", "cmd"}, "c", function()
---     -- 方法1：直接启动 Shottr（如果它已经监听快捷键，这会自动触发）
---     local shottr = hs.application.get("Shottr")
---     if shottr then
---         -- Shottr 已在运行，尝试通过菜单栏触发
---         shottr:selectMenuItem({"Capture", "Area"})
---     else
---         -- 启动 Shottr
---         hs.application.launchOrFocus("Shottr")
---     end
--- end)
-
--- 备用方法：如果 Shottr 支持 URL Scheme 或 CLI
--- 可以通过 osascript 或 shell 命令触发
-
 -- ============================================
 -- 屏幕信息查看（用于配置显示器边距）
 -- ============================================
 
 -- 显示当前所有屏幕的信息（Ctrl+Opt+Cmd+I）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "i", function()
+local function showScreenInfo()
     local screens = hs.screen.allScreens()
     local info = {}
     
@@ -136,7 +96,35 @@ hs.hotkey.bind({"ctrl", "alt", "cmd"}, "i", function()
     local msg = table.concat(info, "\n\n")
     Alert.show(msg, { timeout = 4 })
     print("[ScreenInfo]\n" .. msg)
-end)
+end
+if Shortcuts then Shortcuts.bind("info", showScreenInfo) end
 
 -- Window Context: 自动截屏 OCR 并维护窗口上下文记忆
 -- require("window_context")
+
+for _, failure in ipairs(Shortcuts and Shortcuts.problems or {}) do
+    problems[#problems + 1] = failure
+end
+for _, failure in ipairs(loadFailures) do
+    problems[#problems + 1] = failure
+end
+Preflight.report(problems)
+
+-- 控制台里用 ReloadChecked() 重载：语法有问题就弹窗，不重载
+_G.ReloadChecked = function()
+    local errors = Preflight.check()
+    if #errors > 0 then
+        Preflight.report(errors)
+        return
+    end
+    hs.reload()
+end
+
+-- ============================================
+-- 启动提示
+-- ============================================
+
+if #problems == 0 then
+    notify("Rectangle 风格管理器已加载", "按住 ⌃⌥ / 查看快捷键")
+    print("[RectangleHammerspoon] 配置已加载")
+end

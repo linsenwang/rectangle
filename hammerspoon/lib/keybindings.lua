@@ -1,319 +1,211 @@
--- ============================================
--- 按键绑定帮助面板（按住显示，松手消失）
--- 快捷键：Ctrl+Option + /
--- 支持跟随系统浅色/深色外观自动切换配色
--- ============================================
-
-local helpCanvas = nil
-
--- 浅色 / 深色配色主题
+-- 按住快捷键显示，松开隐藏。内容来自 Shortcuts，面板不获取键盘焦点。
+local M = {}
 local themes = {
-    dark = {
-        titleColor   = { hex = "#FFD866" },              -- 黄色标题
-        keyColor     = { hex = "#78DCE8" },              -- 青色按键
-        descColor    = { hex = "#F8F8F2" },              -- 白色描述
-        dimColor     = { hex = "#75715E" },              -- 灰色分隔/提示
-        headerColor  = { hex = "#FF79C6" },              -- 粉色大标题
-        bgColor      = { hex = "#1E1E1E", alpha = 0.93 },
-        shadowColor  = { hex = "#000000", alpha = 0.4 },
-    },
     light = {
-        titleColor   = { hex = "#9A6700" },              -- 深金色标题
-        keyColor     = { hex = "#0066CC" },              -- 蓝色按键
-        descColor    = { hex = "#1D1D1F" },              -- 深灰描述
-        dimColor     = { hex = "#8E8E93" },              -- 浅灰分隔/提示
-        headerColor  = { hex = "#AF52DE" },              -- 紫色大标题
-        bgColor      = { hex = "#F5F5F7", alpha = 0.95 },
-        shadowColor  = { hex = "#000000", alpha = 0.18 },
-    }
-}
-
--- 主题名：复用统一弹窗模块的外观检测，全项目保持一处定义
-local function currentThemeName()
-    return Alert.appearance()
-end
-
--- 按键绑定列表
-local bindings = {
-    {
-        title = "窗口分屏",
-        items = {
-            { "⌃⌥ ←",      "左半屏循环 (1/2→2/3→5/6)" },
-            { "⌃⌥ →",      "右半屏循环 (1/2→2/3→5/6)" },
-            { "⌃⌥ ↑",      "上半屏" },
-            { "⌃⌥ ↵",      "最大化 (应用边距)" },
-            { "⌃⌥ C",      "窗口居中" },
-            { "⌃⌥ ⇧↑",     "最大化高度" },
-            { "⌃⌥ ⌫",      "还原上一位置/大小" },
-            { "⌃⌥ L",      "居中并稍大 (80%)" },
-        }
+        background = "#FAFAFC", border = "#FFFFFF", rule = "#DCDCE0",
+        text = "#1D1D1F", secondary = "#616167", accent = "#007AFF",
+        key = "#F0F0F3", keyBorder = "#DCDCE1", keyText = "#343438",
     },
-    {
-        title = "鼠标贴边",
-        items = {
-            { "拖动 ↔",    "拖到左右边缘：半屏" },
-            { "拖动 ↑",    "顶部：1/3 / 2/3 / 居中 2/3" },
-            { "拖动 ◤",    "拖到四角：1/4 屏" },
-        }
-    },
-    {
-        title = "四角与三分屏",
-        items = {
-            { "⌃⌥ U",      "左上 1/4" },
-            { "⌃⌥ I",      "右上 1/4" },
-            { "⌃⌥ 0",      "左下 1/4" },
-            { "⌃⌥ 2",      "右下 1/4" },
-            { "⌃⌥ ,",      "左 1/3 循环" },
-            { "⌃⌥ .",      "右 1/3 循环" },
-            { "⌃⌥ ;",      "靠最左 (贴边)" },
-            { "⌃⌥ '",      "靠最右 (贴边)" },
-        }
-    },
-    {
-        title = "窗口调整",
-        items = {
-            { "⌃⌥ =",      "增大宽度" },
-            { "⌃⌥ -",      "减小宽度" },
-            { "⌃⌥ X",      "与上一个焦点窗口交换位置与前后层次（大小不变）" },
-            { "⌃⌥⇧ F",     "布局属性设为「自由」" },
-            { "⌃⌥ ⇧←",     "移到左边屏幕" },
-            { "⌃⌥ ⇧→",     "移到右边屏幕" },
-            { "⌃⌥⌘ ↑",     "最大化高度" },
-            { "⌃⌥⌘ ↓",     "跨显示器移动（保持比例）" },
-        }
-    },
-    -- {
-    --     title = "窗口微调",
-    --     items = {
-    --         { "⌘⌥ ←",      "左移" },
-    --         { "⌘⌥ →",      "右移" },
-    --         { "⌘⌥ ↑",      "上移" },
-    --         { "⌘⌥ ↓",      "下移" },
-    --     }
-    -- },
-    {
-        title = "Edge Dock",
-        items = {
-            { "⌃⌥ 1~9",    "停靠到槽位" },
-            { "⌃⌥⌘ 1~9",   "恢复槽位" },
-        }
-    },
-    {
-        title = "平铺",
-        items = {
-            { "⌃⌥⌘ T",     "平铺当前应用" },
-            { "⌃⌥⌘ A",     "平铺所有应用" },
-            { "⌃⌥⌘ V",     "开发工具平铺 (Code+Ghostty)" },
-            { "⌃⌥⌘ O",     "恢复平铺" },
-            { "⌃⌥⌘ F",     "左右拼接：当前+上一个窗口铺满 (连按对调左右)" },
-            { "⌃⌥⌘ ;",     "设置平铺间距" },
-            { "⌃⌥⌘ M",     "切换平铺模式" },
-        }
-    },
-    {
-        title = "布局",
-        items = {
-            { "⌃⌥⌘ S",     "保存布局" },
-            { "⌃⌥⌘ R",     "恢复布局" },
-            { "⌃⌥⌘ D",     "恢复显示器布局" },
-            { "⌃⌥⇧ D",     "保存显示器布局" },
-        }
-    },
-    {
-        title = "剪贴板",
-        items = {
-            { "⌃⌥⌘ P",     "按顺序逐张粘贴剪贴板图片（再按一次取消）" },
-        }
-    },
-    {
-        title = "CapsWriter",
-        items = {
-            { "⇧→",        "按住录音，松开停止（远程服务未启动时自动唤起）" },
-        }
-    },
-    {
-        title = "其他",
-        items = {
-            { "⌃ L",       "锁定/解锁键盘（再按一次解锁）" },
-            { "⌃⌥⌘ B",     "iLoud 强制重连（首次连接声音小时）" },
-            { "⌃⌥⌘ I",     "屏幕信息查看" },
-            { "⌃⌥ /",      "显示本帮助面板" },
-        }
+    dark = {
+        background = "#252528", border = "#515154", rule = "#414144",
+        text = "#F5F5F7", secondary = "#B5B5BB", accent = "#64B5FF",
+        key = "#39393D", keyBorder = "#4C4C50", keyText = "#F2F2F7",
     },
 }
 
--- 创建帮助面板
-local function createHelpPanel()
-    if helpCanvas then
-        helpCanvas:delete()
-        helpCanvas = nil
-    end
-
-    -- 计算每列放多少个分类（大致均分）
-    local col1Groups = {}
-    local col2Groups = {}
-    local mid = math.ceil(#bindings / 2)
-    for i = 1, mid do
-        table.insert(col1Groups, bindings[i])
-    end
-    for i = mid + 1, #bindings do
-        table.insert(col2Groups, bindings[i])
-    end
-
-    -- 根据系统外观选择主题
-    local theme = themes[currentThemeName()]
-
-    -- 样式参数
-    local fontSize = 13
-    local lineHeight = 18
-    local titleColor = theme.titleColor
-    local keyColor = theme.keyColor
-    local descColor = theme.descColor
-    local dimColor = theme.dimColor
-    local bgColor = theme.bgColor
-
-    -- 计算列高度
-    local function colHeight(groups)
-        local h = 0
-        for _, g in ipairs(groups) do
-            h = h + lineHeight + 4                    -- 标题行
-            h = h + (#g.items * lineHeight)           -- 项目行
-            h = h + 10                                -- 组间距
-        end
-        return h
-    end
-
-    local h1 = colHeight(col1Groups)
-    local h2 = colHeight(col2Groups)
-    local contentH = math.max(h1, h2)
-
-    -- 面板尺寸
-    local paddingX = 24
-    local paddingY = 20
-    local colWidth = 280
-    local gap = 30
-    local panelW = paddingX * 2 + colWidth * 2 + gap
-    local panelH = paddingY * 2 + contentH + 28     -- +28 标题栏
-
-    -- 居中于主屏幕
-    local screen = hs.screen.primaryScreen()
-    local frame = screen:frame()
-    local x = frame.x + (frame.w - panelW) / 2
-    local y = frame.y + (frame.h - panelH) / 2
-
-    helpCanvas = hs.canvas.new({ x = x, y = y, w = panelW, h = panelH })
-
-    -- 阴影效果（先添加，在最底层）
-    helpCanvas:appendElements({
-        type = "rectangle",
-        action = "fill",
-        fillColor = theme.shadowColor,
-        roundedRectRadii = { xRadius = 14, yRadius = 14 },
-        frame = { x = 4, y = 6, w = panelW, h = panelH },
-    })
-
-    -- 背景
-    helpCanvas:appendElements({
-        type = "rectangle",
-        action = "fill",
-        fillColor = bgColor,
-        roundedRectRadii = { xRadius = 12, yRadius = 12 },
-    })
-
-    local currentY = paddingY
-
-    -- 顶部大标题
-    local headerStyle = {
-        font = { name = ".AppleSystemUIFont", size = 16 },
-        color = theme.headerColor,
-        paragraphStyle = { alignment = "center" },
-    }
-    helpCanvas:appendElements({
-        type = "text",
-        text = hs.styledtext.new("Rectangle 快捷键帮助", headerStyle),
-        frame = { x = 0, y = currentY, w = panelW, h = 24 },
-    })
-    currentY = currentY + 32
-
-    -- 绘制单列内容的辅助函数
-    local function drawColumn(groups, startX, colW)
-        local cy = currentY
-        for gi, g in ipairs(groups) do
-            -- 分类标题
-            local titleStyle = {
-                font = { name = ".AppleSystemUIFont", size = fontSize },
-                color = titleColor,
-            }
-            helpCanvas:appendElements({
-                type = "text",
-                text = hs.styledtext.new("▎" .. g.title, titleStyle),
-                frame = { x = startX, y = cy, w = colW, h = lineHeight },
-            })
-            cy = cy + lineHeight + 4
-
-            -- 每个项目
-            for _, item in ipairs(g.items) do
-                local keyStyle = {
-                    font = { name = "Menlo", size = fontSize },
-                    color = keyColor,
-                }
-                local descStyle = {
-                    font = { name = ".AppleSystemUIFont", size = fontSize },
-                    color = descColor,
-                }
-                helpCanvas:appendElements({
-                    type = "text",
-                    text = hs.styledtext.new(item[1], keyStyle),
-                    frame = { x = startX + 8, y = cy, w = 90, h = lineHeight },
-                })
-                helpCanvas:appendElements({
-                    type = "text",
-                    text = hs.styledtext.new(item[2], descStyle),
-                    frame = { x = startX + 100, y = cy, w = colW - 100, h = lineHeight },
-                })
-                cy = cy + lineHeight
+-- 各组保持原有顺序，按实际行数找出最高列最矮的分法。
+local ROW, HEADING, GAP = 32, 31, 22
+local SHADOW = 18
+local TOP, BOTTOM, PAD, GUTTER, COLUMN = 94, 26, 30, 48, 328
+local function split(groups, count)
+    local best, height = {}, math.huge
+    local starts = {}
+    local function visit(col, start, tallest)
+        starts[col] = start
+        local h = -GAP
+        for i = start, #groups - (count - col) do
+            h = h + GAP + HEADING + ROW * #groups[i].items
+            if h >= height then break end
+            if col < count then
+                visit(col + 1, i + 1, math.max(h, tallest))
+            elseif i == #groups and math.max(h, tallest) < height then
+                height = math.max(h, tallest)
+                best = {table.unpack(starts)}
             end
-            cy = cy + 10
         end
     end
-
-    drawColumn(col1Groups, paddingX, colWidth)
-    drawColumn(col2Groups, paddingX + colWidth + gap, colWidth)
-
-    -- 底部提示
-    local footStyle = {
-        font = { name = ".AppleSystemUIFont", size = 11 },
-        color = dimColor,
-        paragraphStyle = { alignment = "center" },
-    }
-    helpCanvas:appendElements({
-        type = "text",
-        text = hs.styledtext.new("松开按键即可关闭", footStyle),
-        frame = { x = 0, y = panelH - 22, w = panelW, h = 16 },
-    })
-
-    helpCanvas:show()
-    helpCanvas:clickActivating(false)
+    visit(1, 1, 0)
+    best[count + 1] = #groups + 1
+    return best, height
 end
 
--- 销毁帮助面板
-local function destroyHelpPanel()
-    if helpCanvas then
-        helpCanvas:delete()
-        helpCanvas = nil
+local function layout(groups, frame)
+    local best
+    for n = math.min(3, #groups), 1, -1 do
+        local starts, content = split(groups, n)
+        local w = PAD * 2 + COLUMN * n + GUTTER * (n - 1)
+        local h = TOP + content + BOTTOM
+        local scale = math.min(1, (frame.w - 2*SHADOW) / w, (frame.h - 2*SHADOW) / h)
+        if not best or scale > best.scale then
+            best = {starts = starts, scale = scale, width = w, height = h, columns = n}
+        end
     end
+    return best
 end
 
--- 监听系统外观变化，若帮助面板正在显示则重建以切换配色
-local themeWatcher = hs.distributednotifications.new(function()
-    print("[KeyBindings] 收到系统外观变化通知")
-    if helpCanvas then
-        createHelpPanel()
+-- 16 点线框图标，沿用系统蓝。矩形参数依次为 x、y、宽、高、圆角。
+local icons = {
+    ["窗口分屏"] = {{0,1,16,14,3}, {7.25,1,1.5,14}},
+    ["四角与三分屏"] = {{0,0,6.5,6.5,1.5},{9.5,0,6.5,6.5,1.5},
+                        {0,9.5,6.5,6.5,1.5},{9.5,9.5,6.5,6.5,1.5}},
+    ["窗口调整"] = {{0,4,16,1.5},{0,11,16,1.5},{3,2,3,5},{10,9,3,5}},
+    ["Edge Dock"] = {{0,1,16,14,3},{11,4,2,8}},
+    ["平铺"] = {{0,1,6,14,1.6},{9,1,7,5.5,1.5},{9,9.5,7,5.5,1.5}},
+    ["布局"] = {{0,1,16,14,3},{0,5,16,1.5},{5,5,1.5,10}},
+    ["输入与剪贴板"] = {{2,2,12,14,2.5},{5,0,6,4},{5,7,6,1.5},{5,10,4,1.5}},
+    ["鼠标贴边"] = {{2.5,0,11,16,5.5},{7.25,3,1.5,4}},
+    ["其他"] = {{0,6.5,3,3},{6.5,6.5,3,3},{13,6.5,3,3}},
+}
+
+local function center(canvas, screen)
+    local size = canvas:size()
+    canvas:topLeft({x = math.floor(screen.x + (screen.w - size.w) / 2),
+                    y = math.floor(screen.y + (screen.h - size.h) / 2)})
+end
+
+-- 可离屏绘制，方便独立检查主题与布局。
+function M.render(groups, screen, appearance)
+    if #groups == 0 then return end
+    local theme = themes[appearance] or themes.light
+    local plan = layout(groups, screen)
+    local s, w, h = plan.scale, plan.width, plan.height
+    local canvas = hs.canvas.new({x=0, y=0, w=math.ceil(w*s)+2*SHADOW, h=math.ceil(h*s)+2*SHADOW})
+    canvas:level(hs.canvas.windowLevels.overlay)
+    canvas:behaviorAsLabels({"canJoinAllSpaces", "fullScreenAuxiliary", "ignoresCycle", "stationary"})
+    canvas:clickActivating(false)
+    local elements = {}
+    local function rect(x, y, width, height, r, fill, stroke, line)
+        elements[#elements + 1] = {
+            type = "rectangle", action = fill and (stroke and "strokeAndFill" or "fill") or "stroke",
+            frame = {x=SHADOW+x*s, y=SHADOW+y*s, w=width*s, h=height*s},
+            roundedRectRadii = {xRadius=r*s, yRadius=r*s},
+            fillColor = fill and {hex=fill}, strokeColor = stroke and {hex=stroke},
+            strokeWidth = (line or 1)*s,
+        }
     end
+    local function label(str, x, cy, width, size, color, font, align)
+        local style = {
+            font = {name=font or ".AppleSystemUIFont", size=size*s},
+            color = {hex=color}, paragraphStyle = {alignment=align or "left"},
+        }
+        local text = hs.styledtext.new(str, style)
+        local metrics = canvas:minimumTextSize(text)
+        if metrics.w > width*s then
+            style.font.size = style.font.size * (width*s - 1) / metrics.w
+            text = hs.styledtext.new(str, style)
+            metrics = canvas:minimumTextSize(text)
+        end
+        local note = str:find("（", 1, true) or str:find(" (", 1, true)
+        if note then text = text:setStyle({color={hex=theme.secondary}}, note) end
+        elements[#elements + 1] = {
+            type = "text", text = text,
+            frame = {x=SHADOW+x*s, y=SHADOW+math.floor(cy*s - metrics.h/2), w=width*s, h=metrics.h+2},
+        }
+    end
+
+    rect(0.5, 0.5, w-1, h-1, 20, theme.background, theme.border)
+    elements[1].withShadow = true
+    elements[1].shadow = {offset={w=0, h=-4}, blurRadius=12, color={white=0, alpha=0.33}}
+    -- 标题栏
+    rect(PAD, 19, 36, 36, 9, "#007AFF")
+    local logo = elements[#elements]
+    logo.fillGradient, logo.fillGradientAngle = "linear", 90
+    logo.fillGradientColors = {{hex="#0064E8"}, {hex="#30A6FF"}}
+    rect(PAD+6.5, 28, 23, 18, 3, nil, "#FFFFFF", 2)
+    rect(PAD+16, 28, 2, 18, 1, "#FFFFFF")
+    label("Rectangle", PAD+48, 36, 112, 21, theme.text, ".AppleSystemUIFontDemi")
+    label("快捷键", PAD+161, 37, 86, 18, theme.secondary, "PingFangSC-Medium")
+    if plan.columns > 1 then
+        local legend = {"⌃  Control", "⌥  Option", "⇧  Shift", "⌘  Command"}
+        local right = w - PAD
+        for i = #legend, 1, -1 do
+            local width = i == 4 and 96 or (i == 3 and 60 or 78)
+            label(legend[i], right-width, 37, width, 14, theme.secondary, nil, "right")
+            right = right - width - 12
+        end
+    end
+    rect(PAD, 73, w-PAD*2, 1, 0, theme.rule)
+
+    local function shortcut(item, x, cy)
+        local mods, key = item[1]:match("^(.-) (.+)$")
+        local chord = item[1]
+        if mods == "拖动" then
+            chord = "拖动  " .. (key == "◤" and "↖" or key)
+        elseif mods then
+            -- 使用窄空格分开修饰键，避免 ⌃⌥⇧ 紧贴成一团。
+            chord = mods:gsub(utf8.charpattern, "%0 ") .. " " .. key:gsub("~", "–")
+        end
+        local kw = (key and key:find("~", 1, true)) and 90 or 78
+        label(item[2], x, cy, COLUMN-kw-10, 15, theme.text)
+        local kx = x + COLUMN - kw
+        rect(kx+0.5, cy-11.5, kw-1, 23, 6, theme.key, theme.keyBorder)
+        label(chord, kx+2, cy, kw-4, 14, theme.keyText, ".AppleSystemUIFontMedium", "center")
+    end
+
+    for col = 1, plan.columns do
+        local x, y = PAD + (col-1) * (COLUMN+GUTTER), TOP
+        if col > 1 then rect(x-GUTTER/2, TOP, 1, h-TOP-BOTTOM, 0, theme.rule) end
+        for index = plan.starts[col], plan.starts[col+1]-1 do
+            local g = groups[index]
+            for _, shape in ipairs(icons[g.title] or icons["其他"]) do
+                local dx, dy, width, height, radius = table.unpack(shape)
+                if radius then
+                    rect(x+dx, y+3+dy, width, height, radius, nil, theme.accent, 1.6)
+                else
+                    rect(x+dx, y+3+dy, width, height, 1.5, theme.accent)
+                end
+            end
+            label(g.title, x+25, y+11, COLUMN-25, 16, theme.text, "PingFangSC-Semibold")
+            y = y + HEADING
+            for _, item in ipairs(g.items) do
+                shortcut(item, x, y + ROW/2)
+                y = y + ROW
+            end
+            y = y + GAP
+        end
+    end
+    canvas:replaceElements(elements)
+    center(canvas, screen)
+    return canvas
+end
+
+local canvas, signature
+local function show()
+    local screen = (hs.mouse.getCurrentScreen() or hs.screen.primaryScreen()):frame()
+    local appearance, groups = Alert.appearance(), Shortcuts.help()
+    local parts = {appearance, screen.w, screen.h}
+    for _, group in ipairs(groups) do
+        parts[#parts+1] = group.title
+        for _, item in ipairs(group.items) do parts[#parts+1] = item[1] .. item[2] end
+    end
+    local key = table.concat(parts, "\n")
+    if canvas and signature == key then
+        center(canvas, screen)
+    else
+        if canvas then canvas:delete() end
+        canvas = M.render(groups, screen, appearance)
+        signature = key
+    end
+    if canvas then canvas:show() end
+end
+
+local function hide()
+    if canvas then canvas:hide() end
+end
+
+M.themeWatcher = hs.distributednotifications.new(function()
+    if canvas and canvas:isShowing() then show() end
 end, "AppleInterfaceThemeChangedNotification")
-themeWatcher:start()
-
--- 绑定：按下显示，松手消失
-hs.hotkey.bind(mash, "/", createHelpPanel, destroyHelpPanel)
-
-print("[KeyBindings] 帮助快捷键已加载 (Ctrl+Option+/ 按住显示，自动跟随系统外观)")
+M.themeWatcher:start()
+Shortcuts.bind("help", show, hide)
+return M

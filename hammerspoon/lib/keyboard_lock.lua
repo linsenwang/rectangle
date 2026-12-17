@@ -36,7 +36,8 @@ local MOD_FLAGS   = {"ctrl", "cmd", "alt", "shift"}
 local MOD_SYMBOLS = {ctrl = "⌃", cmd = "⌘", alt = "⌥", shift = "⇧"}
 
 local toggleKeyCode = hs.keycodes.map[M.config.key]
-local enabled       = toggleKeyCode ~= nil
+local shortcut = Shortcuts.get("lock")
+local enabled = toggleKeyCode ~= nil and not shortcut.invalid
 
 local requiredMods = {}
 for _, m in ipairs(M.config.mods) do
@@ -235,7 +236,7 @@ end)
 
 function M.start()
     if not enabled then
-        print(string.format("[KeyboardLock] 按键配置无效（hs.keycodes.map 里没有 %q），键盘锁未启用",
+        print(string.format("[KeyboardLock] 快捷键不可用（%q），键盘锁未启用",
             tostring(M.config.key)))
         return false
     end
@@ -277,5 +278,6 @@ end
 _G.KeyboardLock = M
 
 M.start()
+shortcut.active = function() return M.tap:isEnabled() end
 
 return M

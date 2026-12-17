@@ -13,8 +13,8 @@
 local M = {}
 
 M.config = {
-    hotkey  = {"ctrl", "alt", "cmd"},   -- 修饰键
-    key     = "p",                      -- 触发键
+    hotkey = Shortcuts.get("paste").mods,
+    key = Shortcuts.get("paste").key,
     interval = 0.2,                    -- 每贴完一张，等多久再贴下一张（秒）
     settle   = 0.08,                    -- 写好剪贴板后等多久再按 ⌘V（秒）
     restoreClipboard = true,            -- 贴完后把剪贴板恢复成原来的多张
@@ -204,7 +204,7 @@ function M.cancel()
     end
 end
 
-M.hotkey = hs.hotkey.bind(M.config.hotkey, M.config.key, M.run)
+M.hotkey = Shortcuts.bind("paste", M.run)
 
 -- 供 hs 命令行 / 自动化调用：
 --   hs -c 'OrderedPasteRun()'

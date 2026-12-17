@@ -44,13 +44,14 @@ local observer = nil         -- hs.axuielement.observer
 local ncApp = nil            -- 通知中心应用对象
 local healthTimer = nil      -- 低频健康检查定时器（可选）
 local appWatcher = nil       -- 通知中心进程重启监听
-local restartPending = false -- 是否有待执行的重建
+local restartTimer = nil -- 是否有待执行的重建
 local seen = {}              -- 通知标识 -> true（已处理过）
 local seenOrder = {}         -- 通知标识，按处理顺序（用于持久化和淘汰）
 local stateDirty = false
-local saveScheduled = false
+local saveTimer = nil
 local lastTriggerAt = 0
 local runningTask = nil      -- 正在执行的 hs.task
+local async = AutoPolicy.async
 local pasteTimer = nil       -- 待执行的自动粘贴定时器
 
 local function cfg()
@@ -192,13 +193,13 @@ end
 -- 通知横幅的 AXDescription 以「应用名, 标题, …」开头
 local function isFromApp(el, names)
     local desc = attr(el, "AXDescription")
-    if type(desc) ~= "string" or desc == "" then
-        desc = bannerText(el)
-    end
+    if type(desc) ~= "string" then return false end
     for _, name in ipairs(names or {}) do
         if name ~= "" and desc:sub(1, #name) == name then
-            local after = desc:sub(#name + 1, #name + 1)
-            if after == "" or after == "," or after == "，" or after == " " or after == "-" then
+            local rest = desc:sub(#name + 1)
+            -- 分隔符按完整 UTF-8 字符比较，不能只取中文逗号的首字节。
+            if rest == "" or rest:sub(1, 1) == "," or rest:sub(1, #"，") == "，"
+                or rest:match("^%s+%-%s+") then
                 return true
             end
         end
@@ -216,13 +217,6 @@ local EDITABLE_ROLES = {
     AXSearchField = true,
 }
 
--- 浏览器 / Electron 的输入框常被报成这些角色，判断不了时按「可以粘贴」处理
-local UNKNOWN_FOCUS_ROLES = {
-    AXWebArea = true,
-    AXGroup = true,
-    AXUnknown = true,
-}
-
 -- 这些前台应用不粘贴（系统界面发过去的按键不会进到输入框）
 local SKIP_PASTE_BUNDLE_IDS = {
     [NC_BUNDLE_ID] = true,
@@ -230,23 +224,18 @@ local SKIP_PASTE_BUNDLE_IDS = {
     ["com.apple.ScreenSaver.Engine"] = true,
 }
 
--- 当前是否可以把验证码粘到前台应用里：前台不是系统界面，
--- 且焦点没有明确停在密码框或按钮等收不到文字的控件上
-local function canAutoPaste()
+-- 校验前台进程、窗口、焦点控件。无法确认焦点时保留剪贴板，交给用户粘贴。
+local function pasteTarget(conf)
     local app = hs.application.frontmostApplication()
-    if not app then return false end
-    local bundleID = app:bundleID()
-    if bundleID and SKIP_PASTE_BUNDLE_IDS[bundleID] then return false end
-
-    local ok, el = pcall(function()
-        return hs.axuielement.systemWideElement():attributeValue("AXFocusedUIElement")
-    end)
-    if not ok or not el then return true end
-
-    local role = attr(el, "AXRole")
-    if type(role) ~= "string" or UNKNOWN_FOCUS_ROLES[role] then return true end
-    if attr(el, "AXSubrole") == "AXSecureTextField" then return false end
-    return EDITABLE_ROLES[role] == true
+    if not app or SKIP_PASTE_BUNDLE_IDS[app:bundleID()] then return end
+    local win = app:focusedWindow()
+    local id = win and win:id()
+    if not id or id <= 0 then return end
+    local el = attr(hs.axuielement.systemWideElement(), "AXFocusedUIElement")
+    if not el or el:pid() ~= app:pid() then return end
+    if attr(el, "AXSubrole") == "AXSecureTextField" or attr(el, "AXEnabled") == false then return end
+    if conf.pasteOnlyInTextFields ~= false and not EDITABLE_ROLES[attr(el, "AXRole")] then return end
+    return {app = app, pid = app:pid(), window = id, field = el}
 end
 
 local function showCodeAlert(text, timeout)
@@ -257,34 +246,24 @@ local function showCodeAlert(text, timeout)
     end
 end
 
--- 复制后：先立刻弹提示（和原来的行为一致），再延迟一点给前台应用发 Cmd+V，
--- 等剪贴板写好、通知横幅事件结束。粘贴只发按键事件，不会切换窗口或抢焦点。
 local function pasteAndNotify(code, conf)
-    local timeout = conf.alertTimeout or 3
-    showCodeAlert("✅ " .. code, timeout)
+    local ok, target
+    if conf.autoPaste ~= false then ok, target = pcall(pasteTarget, conf) end
+    local revision = hs.pasteboard.changeCount()
+    showCodeAlert("✅ " .. code, conf.alertTimeout or 3)
+    if not ok or not target then return end
 
-    if conf.autoPaste == false then
-        return
-    end
-    if conf.pasteOnlyInTextFields ~= false and not canAutoPaste() then
-        log("跳过自动粘贴：前台不是输入框")
-        return
-    end
-
-    pasteTimer = hs.timer.doAfter(conf.pasteDelay or 0.3, function()
+    pasteTimer = async.after(conf.pasteDelay or 0.3, function()
         pasteTimer = nil
-        if conf.pasteOnlyInTextFields ~= false and not canAutoPaste() then
-            log("跳过自动粘贴：前台应用已切换")
+        local valid, current = pcall(pasteTarget, conf)
+        if not valid or not current or current.pid ~= target.pid or current.window ~= target.window
+            or current.field ~= target.field or hs.pasteboard.changeCount() ~= revision
+            or hs.pasteboard.getContents() ~= code then
+            log("焦点或剪贴板已变化，取消自动粘贴")
             return
         end
-
-        local ok, err = pcall(hs.eventtap.keyStroke, {"cmd"}, "v", 50000)
-        if not ok then
-            log("自动粘贴失败：%s", tostring(err))
-            return
-        end
-
-        log("已自动粘贴验证码：%s", code)
+        local sent = pcall(hs.eventtap.keyStroke, {"cmd"}, "v", 0, target.app)
+        log(sent and "已自动粘贴验证码" or "自动粘贴失败")
     end)
 end
 
@@ -304,15 +283,16 @@ local function handleVerificationCode(el, text)
     if code == lastCopiedCode and now - lastCopiedAt < (conf.dedupeSeconds or 30) then
         return true
     end
-    lastCopiedCode, lastCopiedAt = code, now
-
-    local ok, err = pcall(hs.pasteboard.setContents, code)
-    if not ok then
-        log("复制验证码失败：%s", tostring(err))
+    async.cancel(pasteTimer)
+    pasteTimer = nil
+    local ok, written = pcall(hs.pasteboard.setContents, code)
+    if not ok or not written then
+        log("复制验证码失败")
         return true
     end
 
-    log("已复制验证码：%s", code)
+    lastCopiedCode, lastCopiedAt = code, now
+    log("已复制验证码")
     pasteAndNotify(code, conf)
     return true
 end
@@ -335,10 +315,9 @@ end
 -- 写盘去抖：一批通知进来只写一次
 local function scheduleSave()
     stateDirty = true
-    if saveScheduled then return end
-    saveScheduled = true
-    hs.timer.doAfter(2, function()
-        saveScheduled = false
+    if saveTimer then return end
+    saveTimer = async.after(2, function()
+        saveTimer = nil
         if stateDirty then
             pcall(saveState)
         end
@@ -427,23 +406,16 @@ local function runCommand(reason)
         shellCmd = string.format('export PATH="%s:$PATH"; exec %s', extraPath, command)
     end
 
-    local task = hs.task.new("/bin/bash", function(code, _, err)
+    runningTask = true
+    async.run("/bin/bash", {"-c", shellCmd}, function(code)
         runningTask = nil
         if code == 0 then
             log("命令执行完成")
         else
-            log("命令执行失败（exit %s）：%s", tostring(code), tostring(err))
+            log("命令执行失败（exit %s）", tostring(code))
             notify("签到脚本失败", "exit " .. tostring(code))
         end
-    end, {"-c", shellCmd})
-
-    if not task then
-        log("创建任务失败：%s", command)
-        return
-    end
-
-    runningTask = task
-    task:start()
+    end)
 end
 
 -- 处理一条通知（按标识去重）
@@ -452,15 +424,15 @@ local function processBanner(el)
     if not key or not markSeen(key) then return end
 
     local text = bannerText(el)
-    log("新通知：%s", text)
 
     if handleVerificationCode(el, text) then
         return
     end
 
+    if not isFromApp(el, cfg().appNames) then return end
     local kw = hitKeyword(text)
     if kw then
-        runCommand(string.format("命中「%s」：%s", kw, text))
+        runCommand("命中「" .. kw .. "」")
     end
 end
 
@@ -481,10 +453,9 @@ end
 local startObserver
 
 local function scheduleRestart(delay)
-    if restartPending then return end
-    restartPending = true
-    hs.timer.doAfter(delay or 5, function()
-        restartPending = false
+    if restartTimer then return end
+    restartTimer = async.after(delay or 5, function()
+        restartTimer = nil
         startObserver()
     end)
 end
@@ -563,7 +534,7 @@ local function startHealthCheck()
     if interval == nil then interval = 300 end
     if interval <= 0 then return end
 
-    healthTimer = hs.timer.doEvery(interval, function()
+    healthTimer = async.every(interval, function()
         if observer and observer:isRunning() then return end
         log("观察者未在运行，重建监听")
         stopObserver()
@@ -575,14 +546,11 @@ end
 -- 停止监听（供重载或手动关闭使用）
 function M.stop()
     stopObserver()
-    if pasteTimer then
-        pasteTimer:stop()
-        pasteTimer = nil
-    end
-    if healthTimer then
-        healthTimer:stop()
-        healthTimer = nil
-    end
+    async.cancel(pasteTimer)
+    async.cancel(healthTimer)
+    async.cancel(saveTimer)
+    async.cancel(restartTimer)
+    pasteTimer, healthTimer, saveTimer, restartTimer = nil, nil, nil, nil
     if appWatcher then
         appWatcher:stop()
         appWatcher = nil

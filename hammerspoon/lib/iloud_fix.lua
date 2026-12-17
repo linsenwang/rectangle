@@ -21,7 +21,7 @@ local config = {
     address = "eb-06-ef-26-47-19",          -- 蓝牙地址（blueutil 格式）
     blueutil = "/opt/homebrew/bin/blueutil",
 
-    pollInterval = 2,      -- 多久检查一次输出设备是否出现
+    fallbackInterval = 30, -- 仅在音频监听器被占用或启动失败时轮询
     actionDelay = 1.5,     -- 设备出现后等多久动手，让 A2DP 先起流，避免抢断失败
     reconnectGap = 4,      -- 断开后等多久再连，太短音箱来不及接受新连接
     connectRetries = 3,    -- 连接失败的重试次数
@@ -38,7 +38,8 @@ end
 -- 异步执行与定时器：统一走 AutoPolicy.async（内部保留引用，避免被 GC 回收）
 -- ============================================
 
-local run, after = AutoPolicy.async.run, AutoPolicy.async.after
+local async = AutoPolicy.async
+local run, after = async.run, async.after
 
 local function findDevice()
     local ok, devices = pcall(function() return hs.audiodevice.allOutputDevices() end)
@@ -83,7 +84,7 @@ local function connect(attemptsLeft)
         state.busy = false
         log("重连失败：" .. detail)
         notify("iLoud 自动重连失败", "音箱没连上，请手动连接一次")
-    end)
+    end, 15)
 end
 
 local function reconnect(reason, force)
@@ -105,7 +106,7 @@ local function reconnect(reason, force)
         after(config.reconnectGap, function()
             connect(config.connectRetries)
         end)
-    end)
+    end, 10)
 end
 
 function IloudFix.reconnect()
@@ -113,39 +114,58 @@ function IloudFix.reconnect()
 end
 
 -- ============================================
--- 轮询：输出设备一出现就安排一次重连
+-- CoreAudio 的设备列表监听器是进程共享的，避免替换其他模块的回调。
 -- ============================================
 
-if IloudFix.pollTimer then IloudFix.pollTimer:stop() end
-if IloudFix.pendingAction then
-    IloudFix.pendingAction:stop()
-    IloudFix.pendingAction = nil
-end
+local watcher = hs.audiodevice.watcher
+if IloudFix.stopWatching then IloudFix.stopWatching() end
 
--- 启动时已经在连的不动它，避免每次重载配置都断一次
-state.present = findDevice() ~= nil
-log("启动时 iLoud " .. (state.present and "已连接（不处理）" or "未连接"))
-
-IloudFix.pollTimer = hs.timer.doEvery(config.pollInterval, function()
+local function checkDevice()
     local present = findDevice() ~= nil
     if present == state.present then return end
     state.present = present
-
+    async.cancel(IloudFix.pendingAction)
+    IloudFix.pendingAction = nil
     if not present then
         log("iLoud 输出设备已移除")
         return
     end
-
+    if state.busy then return end
     log("iLoud 输出设备已出现，准备由 Mac 侧重连")
-    if IloudFix.pendingAction then IloudFix.pendingAction:stop() end
     IloudFix.pendingAction = after(config.actionDelay, function()
         IloudFix.pendingAction = nil
         if state.busy or not findDevice() then return end
         reconnect("新连接", false)
     end)
-end)
+end
 
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "b", function()
+local checkTimer = hs.timer.delayed.new(0.2, checkDevice)
+local function deviceChanged(event)
+    if event == "dev#" or event == "dOut" or event == "sOut" then checkTimer:start() end
+end
+
+function IloudFix.stopWatching()
+    if IloudFix.watching then watcher.setCallback(nil) end
+    checkTimer:stop()
+    async.cancel(IloudFix.pollTimer)
+    async.cancel(IloudFix.pendingAction)
+    IloudFix.watching, IloudFix.pollTimer, IloudFix.pendingAction = false, nil, nil
+end
+
+-- 启动时已经在连的不动它，避免每次重载配置都断一次。
+state.present = findDevice() ~= nil
+if watcher and not watcher.isRunning() then
+    watcher.setCallback(deviceChanged)
+    watcher.start()
+    IloudFix.watching = watcher.isRunning()
+    if not IloudFix.watching then watcher.setCallback(nil) end
+end
+if not IloudFix.watching then
+    log("音频监听不可用，改用低频检查")
+    IloudFix.pollTimer = async.every(config.fallbackInterval, checkDevice)
+end
+
+Shortcuts.bind("speaker", function()
     IloudFix.reconnect()
 end)
 

@@ -8,7 +8,7 @@
 -- ============================================
 
 -- 左半屏循环：只有已经在左半屏位置时才循环
-hs.hotkey.bind(mash, "left", function()
+Shortcuts.bind("left", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     -- 只在窗口不处于任何受管布局时才保存快照，避免循环时覆盖原始位置
@@ -52,7 +52,7 @@ hs.hotkey.bind(mash, "left", function()
 end)
 
 -- 右半屏循环：只有已经在右半屏位置时才循环
-hs.hotkey.bind(mash, "right", function()
+Shortcuts.bind("right", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     -- 只在窗口不处于任何受管布局时才保存快照，避免循环时覆盖原始位置
@@ -114,7 +114,7 @@ end)
 -- ============================================
 
 -- 上半屏
-hs.hotkey.bind(mash, "up", function()
+Shortcuts.bind("top", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -134,7 +134,7 @@ end)
 -- end)
 
 -- 最大化（应用边距）
-hs.hotkey.bind(mash, "return", function()
+Shortcuts.bind("maximize", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -144,7 +144,7 @@ hs.hotkey.bind(mash, "return", function()
 end)
 
 -- 居中（手动计算，无动画，考虑边距）
-hs.hotkey.bind(mash, "c", function()
+Shortcuts.bind("center", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -161,12 +161,12 @@ hs.hotkey.bind(mash, "c", function()
 end)
 
 -- 还原（Backspace/Delete 键）
-hs.hotkey.bind(mash, "delete", function()
+Shortcuts.bind("undo", function()
     restoreWindow(hs.window.focusedWindow())
 end)
 
 -- 几乎最大化（Almost Maximize）- Ctrl+Opt+L
-hs.hotkey.bind(mash, "l", function()
+Shortcuts.bind("large", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -181,7 +181,7 @@ hs.hotkey.bind(mash, "l", function()
 end)
 
 -- 最大化高度
-hs.hotkey.bind(mashShift, "up", function()
+Shortcuts.bind("height", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -196,7 +196,7 @@ end)
 -- ============================================
 
 -- 左上
-hs.hotkey.bind(mash, "u", function()
+Shortcuts.bind("topLeft", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -209,7 +209,7 @@ hs.hotkey.bind(mash, "u", function()
 end)
 
 -- 右上
-hs.hotkey.bind(mash, "i", function()
+Shortcuts.bind("topRight", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -223,7 +223,7 @@ hs.hotkey.bind(mash, "i", function()
 end)
 
 -- 左下
-hs.hotkey.bind(mash, "0", function()
+Shortcuts.bind("bottomLeft", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -237,7 +237,7 @@ hs.hotkey.bind(mash, "0", function()
 end)
 
 -- 右下
-hs.hotkey.bind(mash, "2", function()
+Shortcuts.bind("bottomRight", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -259,7 +259,7 @@ end)
 thirdCycleState = {}
 
 -- 左 1/3 循环：只有在左侧1/3位置时才循环位置（左→中→右）
-hs.hotkey.bind(mash, ",", function()
+Shortcuts.bind("thirdLeft", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -300,7 +300,7 @@ hs.hotkey.bind(mash, ",", function()
 end)
 
 -- 右 1/3 循环：只有在右侧1/3位置时才反向循环（右→中→左）
-hs.hotkey.bind(mash, ".", function()
+Shortcuts.bind("thirdRight", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -386,13 +386,13 @@ local function resizeWidth(win, delta)
     setWinFrame(win, hs.geometry.rect(newX, frame.y, newW, frame.h))
 end
 
-hs.hotkey.bind(mash, "=", function()
+Shortcuts.bind("wider", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     resizeWidth(win, resizeStep)
 end)
 
-hs.hotkey.bind(mash, "-", function()
+Shortcuts.bind("narrower", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     resizeWidth(win, -resizeStep)
@@ -410,18 +410,21 @@ local function moveToAdjacentScreen(win, east)
     else
         win:moveOneScreenWest()
     end
-    hs.timer.doAfter(0.15, function()
-        pcall(function() WindowProfile.apply(win, mode) end)
+    AutoPolicy.async.after(0.15, function()
+        pcall(function()
+            if WindowProfile.getMode(win) ~= mode then return end
+            WindowProfile.apply(win, mode)
+        end)
     end)
 end
 
-hs.hotkey.bind(mashShift, "right", function()
+Shortcuts.bind("east", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     moveToAdjacentScreen(win, true)
 end)
 
-hs.hotkey.bind(mashShift, "left", function()
+Shortcuts.bind("west", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     moveToAdjacentScreen(win, false)
@@ -432,7 +435,7 @@ end)
 -- ============================================
 
 -- 靠在最左（左边贴边，无边距）
-hs.hotkey.bind(mash, ";", function()
+Shortcuts.bind("edgeLeft", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -445,7 +448,7 @@ hs.hotkey.bind(mash, ";", function()
 end)
 
 -- 靠在最右（右边贴边，无边距）
-hs.hotkey.bind(mash, "'", function()
+Shortcuts.bind("edgeRight", function()
     local win = hs.window.focusedWindow()
     if not win then return end
     saveWindowState(win)
@@ -747,7 +750,7 @@ local function moveToOtherScreen()
 end
 
 -- Ctrl+Alt+Cmd + ↓：跨显示器移动（保持布局模式）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "down", moveToOtherScreen)
+Shortcuts.bind("otherScreen", moveToOtherScreen)
 
 -- ============================================
 -- 屏幕变化后的窗口重排
@@ -919,4 +922,4 @@ local function swapWithPreviousWindow()
 end
 
 -- Ctrl+Option + X：与上一个焦点窗口交换位置与前后层次（大小不变）
-hs.hotkey.bind(mash, "x", swapWithPreviousWindow)
+Shortcuts.bind("swap", swapWithPreviousWindow)

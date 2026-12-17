@@ -5,9 +5,9 @@
 -- 而不是沿用上一个屏幕的像素尺寸。
 --
 -- 属性来源：
---   1. 每次通过快捷键摆放窗口（setWinFrame → touch）后自动识别
---   2. 手动拖动/缩放窗口（窗口过滤器事件）后自动识别
---   3. 兜底：每 10 秒全量记录一次
+--   1. 每次通过快捷键摆放窗口（setWinFrame → userChanged）后自动识别
+--   2. 手动拖动/缩放窗口（鼠标松开和窗口过滤器事件）后自动识别
+--   3. 兜底：每 60 秒全量记录一次
 -- 识别不出固定布局的窗口记为「自由」，按屏幕相对比例适配；
 -- ⌃⌥⇧F 可以把窗口固定为「自由」，再按一次恢复自动识别。
 --
@@ -27,7 +27,7 @@ WindowProfile = {
     snapshots = {},     -- winId -> { screen = 屏幕 rect, frame = 窗口 rect }：上次记录的几何
     dirty = {},         -- winId -> { win = 窗口, snapshotOnly = bool }：待记录的窗口
     pending = false,    -- 显示器变化进行中：这段时间内不覆盖记录
-    suppressUntil = 0,  -- 按属性重排期间：不把重排结果当成窗口的新属性
+    suppressUntil = {}, -- winId -> 忽略系统搬动的截止时间，用户操作除外
     dockStateDirty = false,  -- Edge Dock 槽位恢复目标被修正过，需要落盘
     recordDelay = 0.4,  -- 窗口停止变化后多久记录（等 AX 生效、合并连续事件）
     reapplyDelay = 1.2, -- 显示器变化后多久按属性重新布局
@@ -47,10 +47,25 @@ local function sameRect(a, b)
     return a and b and a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
 end
 
--- 换屏（或按属性重排）刚过去的一小段时间：这期间的窗口几何可能还是系统搬过来的残留值，
--- 只允许更新快照，不允许把它记成新的布局属性
-local function taggingSuppressed()
-    return WindowProfile.pending or now() < WindowProfile.suppressUntil
+local async = AutoPolicy.async
+local retries = {}  -- 窗口重排校验，手动布局或窗口销毁时撤销
+
+local function cancelRetry(id)
+    async.cancel(retries[id])
+    retries[id] = nil
+end
+
+local function protect(id, deadline)
+    WindowProfile.suppressUntil[id] = math.max(WindowProfile.suppressUntil[id] or 0, deadline)
+end
+
+-- 系统搬动的窗口只更新快照，不能覆盖既有属性。
+local function taggingSuppressed(id)
+    return WindowProfile.pending or now() < (WindowProfile.suppressUntil[id] or 0)
+end
+
+local function dragging(win)
+    return MouseSnap and MouseSnap.isDragging and MouseSnap.isDragging(win)
 end
 
 -- 窗口当前几何是否已经是「该属性应有的样子」（按属性重排时判断要不要动手）
@@ -232,27 +247,30 @@ function WindowProfile.resolveDockLayout(win, frame, screen)
 end
 
 -- 记录窗口当前的屏幕与几何，作为「自由」重排和「屏幕是否变化」判断的依据
-local function snapshot(win)
+local function snapshot(win, manual)
     local id = win:id()
     local screen = win:screen()
     if not id or not screen then return end
     local frame = win:frame()
     local max = screen:frame()
     if not frame or not max then return end
+    local previous = WindowProfile.snapshots[id]
     WindowProfile.snapshots[id] = {
         screen = { x = max.x, y = max.y, w = max.w, h = max.h },
         frame  = { x = frame.x, y = frame.y, w = frame.w, h = frame.h },
+        manual = manual or (previous and previous.manual
+            and sameRect(previous.screen, max) and sameRect(previous.frame, frame)),
     }
+    return true
 end
 
 -- 槽位窗口的布局属性：优先用「停靠瞬间」记录在槽位上的属性；
 -- 只有从状态文件恢复、槽位还没带属性的旧数据才用「停靠前 frame」反推（窗口自身已被藏到屏幕外）
-local function recordDocked(slot, slotIndex)
-    if taggingSuppressed() then return end
+local function recordDocked(slot, slotIndex, explicit)
     local win = slotWindow(slot)
     local id = win and win:id()
     local frame = slot and slot.originalFrame
-    if not id or not frame then return end
+    if not id or not frame or (not explicit and taggingSuppressed(id)) then return end
     local screen = screenForRect(frame)
     if not screen then
         -- 坐标不在任何屏幕上（历史状态里存过屏幕外的隐藏位置）→ 先按当前屏幕修好再推断
@@ -305,21 +323,18 @@ local function recordDocked(slot, slotIndex)
 end
 
 -- 记录窗口当前的布局属性（几何形状 → 属性）
-local function record(win)
-    if taggingSuppressed() then return end
-
+local function record(win, explicit)
+    local id = win:id()
+    if not id or (not explicit and WindowProfile.tags[id] and taggingSuppressed(id)) then return end
     local slot, slotIndex = dockSlotOf(win)
     if slot then
-        recordDocked(slot, slotIndex)
+        recordDocked(slot, slotIndex, explicit)
         return
     end
 
-    local id = win:id()
-    local screen = win:screen()
-    if not id or not screen then return end
-    local frame = win:frame()
-    local max = screen:frame()
-    if not frame or not max then return end
+    local snap = WindowProfile.snapshots[id]
+    if not snap then return end
+    local frame, max = snap.frame, snap.screen
 
     local existing = WindowProfile.tags[id]
     if existing and existing.pinned then
@@ -330,8 +345,8 @@ local function record(win)
         return
     end
 
-    local detected = detectLayoutMode(win) or freeMode(frame, max)
-    if WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
+    local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+    if not explicit and WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
         -- 应用启动/恢复过程中的临时小几何，不要覆盖上一次可信的 mode
         return
     end
@@ -351,7 +366,7 @@ local function flush()
     for id, item in pairs(queue) do
         local win = item.win
         local ok, wid = pcall(function() return win:id() end)
-        if ok and wid == id and isManaged(win) then
+        if ok and wid == id and isManaged(win) and not dragging(win) then
             local slot = dockSlotOf(win)
             if slot then
                 -- 槽位窗口：当前位置是「藏在屏幕右下角」，不能当成布局记录
@@ -359,8 +374,7 @@ local function flush()
                     recordDocked(slot)
                 end
             else
-                snapshot(win)
-                if not item.snapshotOnly then
+                if snapshot(win) and not item.snapshotOnly then
                     record(win)
                 end
             end
@@ -377,12 +391,12 @@ WindowProfile.flushTimer = hs.timer.delayed.new(WindowProfile.recordDelay, flush
 -- 窗口发生变化（快捷键摆放 / 拖动 / 缩放 / 新建）时标记待记录
 -- @param snapshotOnly 只更新几何记录，不改布局属性（重排自身触发的变化用）
 function WindowProfile.touch(win, snapshotOnly)
-    if WindowProfile.pending or not win then return end
+    if not win then return end
     local id = win:id()
-    if not id then return end
+    if not id or (WindowProfile.pending and WindowProfile.tags[id]) then return end
 
     -- 重排刚结束的一小段时间内，几何变化来自我们自己的重排，不代表新属性
-    local suppressed = now() < WindowProfile.suppressUntil
+    local suppressed = WindowProfile.tags[id] and taggingSuppressed(id)
     local item = WindowProfile.dirty[id]
     if item then
         item.win = win
@@ -391,6 +405,18 @@ function WindowProfile.touch(win, snapshotOnly)
         WindowProfile.dirty[id] = { win = win, snapshotOnly = snapshotOnly or suppressed }
     end
     WindowProfile.flushTimer:start()
+end
+
+-- 快捷键或拖动结束后立即采用用户选择。只撤销该窗口的校验，不解除其他窗口
+-- 的过渡保护；稍后到达的系统 AX 通知依然不能把临时尺寸当成属性。
+function WindowProfile.userChanged(win)
+    if not isManaged(win) then return end
+    local id = win:id()
+    if not id or id <= 0 then return end
+    cancelRetry(id)
+    WindowProfile.dirty[id] = nil
+    if dockSlotOf(win) then return end
+    if snapshot(win, true) then record(win, true) end
 end
 
 -- 获取窗口的布局属性
@@ -402,15 +428,17 @@ end
 
 -- 在窗口当前所在的屏幕上按属性重排
 -- @param mode 指定属性（可选，缺省用记录的属性；都没有则按上次记录的屏幕比例重排）
+-- @param skipDocked 批量处理时槽位单独重排
 -- @return 是否调整过该窗口
-function WindowProfile.apply(win, mode)
-    if not isManaged(win) then return false end
+function WindowProfile.apply(win, mode, skipDocked)
+    if not isManaged(win) or dragging(win) then return false end
     local id = win:id()
     if not id then return false end
 
     -- 槽位窗口不能直接按属性摆放（会把它从屏幕外拉回来），改走槽位修正
     local slot, slotIndex = dockSlotOf(win)
     if slot then
+        if skipDocked then return false end
         return WindowProfile.applyDocked(slot, slotIndex)
     end
 
@@ -420,6 +448,10 @@ function WindowProfile.apply(win, mode)
     local snap = WindowProfile.snapshots[id]
 
     if not mode then
+        -- 识别属性有容差。比如手动调整为接近半屏，只在可用区域变化后才按半屏重算。
+        if snap and snap.manual and sameRect(snap.screen, max) and sameRect(snap.frame, win:frame()) then
+            return false
+        end
         local recorded = WindowProfile.tags[id]
         if recorded then
             -- 有属性就以属性为准：几何已经符合属性就不动它（避免无谓的 setFrame 抖动），
@@ -433,16 +465,18 @@ function WindowProfile.apply(win, mode)
         end
     end
 
-    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + 0.8)
+    cancelRetry(id)
+    protect(id, now() + 0.8)
     applyLayoutMode(win, mode, screen)
 
     -- 回读校验：应用/系统可能钳住尺寸（最小/最大尺寸限制），只写一次就当作完成会让
     -- 「按属性重排」静默失效。隔一小会儿确认一次，还是不对就补写一次（只重试一次，不循环）
-    hs.timer.doAfter(0.2, function()
-        if not isManaged(win) or dockSlotOf(win) then return end
+    retries[id] = async.after(0.2, function()
+        retries[id] = nil
+        if not isManaged(win) or win:id() ~= id or dockSlotOf(win) or dragging(win) then return end
         local s = win:screen()
         if not s or matchesMode(win, mode, s) then return end
-        WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + 0.8)
+        protect(id, now() + 0.8)
         applyLayoutMode(win, mode, s)
     end)
     return true
@@ -541,11 +575,11 @@ end
 function WindowProfile.reapplyAll()
     local count = 0
     for _, win in ipairs(hs.window.allWindows()) do
-        local ok, applied = pcall(WindowProfile.apply, win)
+        local ok, applied = pcall(WindowProfile.apply, win, nil, true)
         if ok and applied then count = count + 1 end
     end
 
-    -- Edge Dock 槽位里的窗口可能不在 allWindows 里（被藏到屏幕外），单独再扫一遍
+    -- 槽位统一在这里处理（即使窗口也出现在 allWindows 中也只处理一次）。
     if EdgeDock and EdgeDock.slots then
         local maxSlots = (EdgeDock.config and EdgeDock.config.maxSlots) or 9
         for i = 1, maxSlots do
@@ -570,7 +604,7 @@ end
 function WindowProfile.scheduleReapply(delay)
     local wait = delay or WindowProfile.reapplyDelay
     WindowProfile.pending = true
-    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + wait + (WindowProfile.settleExtra or 1.5))
+    WindowProfile.suppressRecording(wait + WindowProfile.settleExtra)
     WindowProfile.reapplyTimer:start(wait)
 end
 
@@ -578,19 +612,17 @@ end
 -- 可用高度上（要过一阵才刷新自己的 NSScreen）。这期间录下来的几何是过渡值，
 -- 会把「全高」错记成「居中/自由」，所以先压住，等应用允许窗口长高后再记录。
 function WindowProfile.suppressRecording(seconds)
-    WindowProfile.suppressUntil = math.max(WindowProfile.suppressUntil, now() + (seconds or 0))
+    -- 仅保护已经有布局的窗口。启动时和过渡期中新建的窗口仍可建立首份记录。
+    local deadline = now() + (seconds or 0)
+    for id in pairs(WindowProfile.tags) do protect(id, deadline) end
 end
 
 -- 全量记录一遍（启动时和兜底轮询用）
 function WindowProfile.recordAll()
     local count = 0
     for _, win in ipairs(hs.window.allWindows()) do
-        if isManaged(win) then
-            local slot = dockSlotOf(win)
-            if slot then
-                recordDocked(slot)
-            else
-                snapshot(win)
+        if isManaged(win) and not dragging(win) then
+            if not dockSlotOf(win) and snapshot(win) then
                 record(win)
             end
             count = count + 1
@@ -601,7 +633,7 @@ function WindowProfile.recordAll()
         local maxSlots = (EdgeDock.config and EdgeDock.config.maxSlots) or 9
         for i = 1, maxSlots do
             local slot = EdgeDock.slots[i]
-            if slot and slotWindow(slot) then
+            if slot then
                 recordDocked(slot, i)
             end
         end
@@ -698,27 +730,24 @@ local function meaningfulGeometry(win)
 end
 
 -- ⌃⌥⇧F：固定为「自由」（只按屏幕比例适配，不吸附固定布局），再按一次恢复自动识别
-hs.hotkey.bind(mashShift, "f", function()
+Shortcuts.bind("free", function()
     local win = hs.window.focusedWindow()
     if not isManaged(win) then return end
     local id = win:id()
     if not id then return end
 
     local slot = dockSlotOf(win)
-    -- 这是用户显式操作，即使正处在换屏后的记录压制期也要按用户意图记录
-    local savedSuppress, savedPending = WindowProfile.suppressUntil, WindowProfile.pending
-    WindowProfile.suppressUntil, WindowProfile.pending = 0, false
+    cancelRetry(id)
 
     local current = WindowProfile.tags[id]
     if current and current.pinned then
         WindowProfile.tags[id] = nil
         if slot then
             slot.mode = nil   -- 丢掉槽位上的旧属性，下面 record 会按停靠前 frame 重新识别
-            record(win)
+            record(win, true)
             slot.mode = WindowProfile.tags[id]
-        else
-            snapshot(win)
-            record(win)
+        elseif snapshot(win) then
+            record(win, true)
         end
         Alert.show("布局属性：自动识别（" .. WindowProfile.describe(WindowProfile.tags[id]) .. "）", { timeout = 1.5 })
     else
@@ -731,8 +760,6 @@ hs.hotkey.bind(mashShift, "f", function()
             Alert.show("布局属性：自由（按屏幕比例适配）", { timeout = 1.5 })
         end
     end
-
-    WindowProfile.suppressUntil, WindowProfile.pending = savedSuppress, savedPending
 end)
 
 -- ============================================
@@ -772,16 +799,25 @@ function WindowProfile.init()
         WindowProfile.touch(win)
     end)
 
-    -- 兜底：每 10 秒全量记录一次，防止漏掉 AX 事件
-    -- 必须保留定时器引用：hs.timer 的重复定时器一旦被 GC 就不再触发（此前这个兜底扫描是死掉的）
-    WindowProfile.recordTimer = hs.timer.doEvery(10, function()
+    WindowProfile.windowFilter:subscribe(hs.window.filter.windowDestroyed, function(win)
+        local id = win and win:id()
+        if not id then return end
+        cancelRetry(id)
+        WindowProfile.suppressUntil[id] = nil
+        WindowProfile.dirty[id] = nil
+        WindowProfile.snapshots[id] = nil
+        WindowProfile.tags[id] = nil
+    end)
+
+    -- 兜底：每 60 秒全量记录一次，防止漏掉 AX 事件
+    WindowProfile.recordTimer = async.every(60, function()
         if not WindowProfile.pending then
             WindowProfile.recordAll()
         end
     end)
 
     -- 启动时等窗口稳定后记录一遍（保留引用，否则可能被 GC 回收）
-    WindowProfile.startupRecordTimer = hs.timer.doAfter(2, function()
+    WindowProfile.startupRecordTimer = async.after(2, function()
         local count = WindowProfile.recordAll()
         WindowProfile.initialRecorded = now()
         print(string.format("[WindowProfile] 已记录 %d 个窗口的布局属性", count))

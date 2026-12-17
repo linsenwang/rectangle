@@ -180,7 +180,7 @@ function StitchFullscreen.stitch()
 end
 
 -- 快捷键：拼接全屏（Ctrl+Option+Cmd+F）
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "f", function()
+Shortcuts.bind("stitch", function()
     StitchFullscreen.stitch()
 end)
 
