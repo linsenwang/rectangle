@@ -1,11 +1,10 @@
 -- ============================================
 -- 手柄连接 hook：蓝牙连上 Pro Controller / Xbox 等手柄时自动启动 xbox
 -- 依赖 blueutil（brew install blueutil）与 pm2
--- 与 Raycast 里的 "Toggle Xbox" 等价，只是改为按手柄连接状态自动触发：
---   · 手柄连上 → pm2 start/restart xbox（已在运行则跳过）
---   · 手柄断开 → 等 stopDelay 秒后 pm2 stop xbox
--- 检测方式：轮询 blueutil --paired 的 connected 字段（Hammerspoon 没有
---           蓝牙连接事件可订阅，只能轮询；已配对设备数量少，开销可忽略）
+-- 连上时立即检查 pm2，已在运行则交给 concom 的 SDL 热插拔处理。
+-- 下一轮蓝牙检查时，若同一进程仍未发现任何手柄，重启一次恢复 SDL。
+-- 默认断开后保留待机进程，避免每次重连都要重启 Python、SDL 和输入后端。
+-- 如需断开后停止服务，可将 stopOnDisconnect 改为 true。
 -- ============================================
 
 GamepadHook = GamepadHook or {}
@@ -31,9 +30,9 @@ local config = {
     ecosystem = "/Users/yangqian/Downloads/concom/ecosystem.config.js",
     blueutil = "/opt/homebrew/bin/blueutil",
 
-    pollInterval = 3,        -- 蓝牙状态轮询间隔（秒）
-    startDelay = 2,          -- 检测到连接后等几秒再启动，避开刚连上时的抖动
-    stopOnDisconnect = true, -- 手柄断开后是否停止 xbox
+    pollInterval = 3,         -- 已连接时的检查间隔（秒）
+    connectInterval = 0.75,   -- 等待连接时更快发现手柄
+    stopOnDisconnect = false, -- 让 concom 自己按 idle_action 待机或退出
     stopDelay = 20,          -- 断开后等这么久再停，避免瞬断导致反复启停
     checkOnLoad = true,      -- 加载配置时检查一次当前已连接的手柄
     alertOnStart = true,     -- 启动/停止时用 Alert 弹窗提示
@@ -81,16 +80,19 @@ local state = {
     pad = nil,          -- 当前连接的手柄 { name, address }
     polling = false,    -- blueutil 查询进行中
     pm2Busy = false,    -- pm2 操作进行中
-    startTimer = nil,   -- 待执行的启动
+    startPending = false, -- 在下一次成功轮询时补做被占用的启动请求
+    retries = 0,        -- 本次连接剩余的启动重试次数
+    verifyAt = nil,     -- 本次连接仅复查一次，给 SDL 留出热插拔时间
     stopTimer = nil,    -- 待执行的停止
 }
 
+local poll
 local lastError = nil
 
 local function logError(kind, msg)
     if lastError == kind then return end
     lastError = kind
-    if msg then log(msg) end
+    if msg then log("%s", msg) end
 end
 
 local function isGamepadName(name)
@@ -116,7 +118,7 @@ end
 -- 查询当前已连接的手柄；cb(pad or nil, failed)
 -- failed=true 表示查询本身失败，此时不能把 nil 当成"手柄已断开"
 local function query(cb)
-    run(config.blueutil, {"--paired", "--format", "json"}, function(code, out, err)
+    run(config.blueutil, {"--connected", "--format", "json"}, function(code, out, err)
         if code ~= 0 then
             logError("blueutil", "读取蓝牙设备失败：" .. trim(err ~= "" and err or out))
             cb(nil, true)
@@ -139,7 +141,16 @@ end
 -- pm2 启停
 -- ============================================
 
--- cb(status)：status 为 "online" / "stopped" / ...；未注册时为 false；失败为 nil
+-- 仅在 SDL 没发现任何手柄时有此标记。重启前要与 PM2 的当前 PID 核对。
+local function waitingPid()
+    local file = io.open(config.ecosystem:gsub("[^/]+$", ".concom-waiting.lock"), "r")
+    if not file then return nil end
+    local pid = file:read("n")
+    file:close()
+    return pid
+end
+
+-- cb(status, pid)：未注册时 status 为 false，失败为 nil
 -- pm2 jlist 全量输出约 80KB，会把 hs.task 的输出管道塞满导致进程不退出，
 -- 所以在 shell 里先用 jq 过滤出目标进程的状态再交给 hs.task
 local function pm2Status(cb)
@@ -148,15 +159,17 @@ local function pm2Status(cb)
         'set -o pipefail; n="$0"; f="$1"; shift; ' ..
             'exec "$@" < /dev/null | /usr/bin/jq -r --arg n "$n" "$f"',
         config.pm2Name,
-        '.[] | select(.name == $n) | .pm2_env.status',
+        '.[] | select(.name == $n) | [.pm2_env.status, .pid] | @tsv',
         "/usr/bin/env", "PATH=" .. config.pm2Path, config.pm2, "jlist",
     }, function(code, out, err)
-        local status = trim(out)
-        if code ~= 0 or (status == "" and trim(err) ~= "") then
+        local row = trim(out)
+        if code ~= 0 or (row == "" and trim(err) ~= "") then
             cb(nil)
             return
         end
-        cb(status ~= "" and status or false)
+        if row == "" then return cb(false) end
+        local status, pid = row:match("^([^\t]+)\t(%d+)$")
+        cb(status, tonumber(pid))
     end)
 end
 
@@ -169,25 +182,50 @@ local function stopXbox(reason)
             log(reason .. "，xbox 已停止")
             if config.alertOnStop then popup("xbox 已停止（手柄已断开）") end
         else
-            log("停止 xbox 失败：" .. trim(err ~= "" and err or out))
+            log("停止 xbox 失败：%s", trim(err ~= "" and err or out))
         end
     end)
 end
 
-local function startXbox(padName)
-    if state.pm2Busy then return end
-    state.pm2Busy = true
+local function startFailed(message)
+    state.pm2Busy = false
+    if state.pad and state.retries > 0 then
+        state.retries = state.retries - 1
+        state.startPending = true
+        M.pollTimer:setNextTrigger(config.connectInterval)
+        log("%s，下次检查时重试", message)
+    else
+        log("%s", message)
+    end
+end
 
-    pm2Status(function(status)
-        if status == nil then
+local function startXbox(recoverPid)
+    if state.pm2Busy then return end
+    state.startPending = false
+    state.pm2Busy = true
+    local started = hs.timer.absoluteTime()
+
+    pm2Status(function(status, pid)
+        -- 查询期间可能已断开或重载模块，避免启动过期请求。
+        if not state.pad or M.refresh ~= poll then
             state.pm2Busy = false
-            log("读取 pm2 状态失败，跳过启动")
             return
         end
-
-        if status == "online" then
+        local padName = state.pad.name
+        if recoverPid then
+            -- 复查期间可能已激活、换手柄或手动停掉服务。只恢复原进程一次。
+            if status ~= "online" or pid ~= recoverPid or waitingPid() ~= pid or state.startPending then
+                state.pm2Busy = false
+                return
+            end
+            log("蓝牙已连接 %s，SDL 仍未发现手柄，重启 xbox 恢复", padName)
+        elseif status == nil then
+            startFailed("读取 pm2 状态失败")
+            return
+        elseif status == "online" then
             state.pm2Busy = false
-            log("手柄 " .. padName .. " 已连接，xbox 已在运行")
+            log("手柄 %s 已连接，xbox 已在运行（检查耗时 %.0f ms）",
+                padName, (hs.timer.absoluteTime() - started) / 1e6)
             return
         end
 
@@ -200,12 +238,14 @@ local function startXbox(padName)
         end
 
         runPm2(args, function(code, out, err)
-            state.pm2Busy = false
+            if M.refresh ~= poll then return end
             if code == 0 then
-                log("手柄 " .. padName .. " 已连接，xbox 已启动")
+                state.pm2Busy = false
+                log("手柄 %s 已连接，pm2 已启动 xbox（耗时 %.0f ms）",
+                    padName, (hs.timer.absoluteTime() - started) / 1e6)
                 if config.alertOnStart then popup("✅ xbox 已启动 " .. padName) end
             else
-                log("启动 xbox 失败：" .. trim(err ~= "" and err or out))
+                startFailed("启动 xbox 失败：" .. trim(err ~= "" and err or out))
             end
         end)
     end)
@@ -214,27 +254,6 @@ end
 -- ============================================
 -- 状态切换
 -- ============================================
-
-local function scheduleStart(pad)
-    cancel(state.startTimer)
-    state.startTimer = after(config.startDelay, function()
-        state.startTimer = nil
-        M._startTimer = nil
-        -- 等待期间可能又断开了，动手前再确认一次
-        query(function(current, failed)
-            if failed then
-                log("确认手柄状态失败，跳过本次启动")
-                return
-            end
-            if not current then
-                log("等待启动期间手柄已断开，跳过")
-                return
-            end
-            startXbox(current.name)
-        end)
-    end)
-    M._startTimer = state.startTimer
-end
 
 local function scheduleStop()
     cancel(state.stopTimer)
@@ -246,8 +265,8 @@ local function scheduleStop()
                 log("确认手柄状态失败，跳过本次停止")
                 return
             end
-            if current then
-                log("等待停止期间手柄重新连上，跳过")
+            if current or state.pad or M.refresh ~= poll then
+                log("停止请求已失效，跳过")
                 return
             end
             stopXbox("手柄已断开")
@@ -265,12 +284,18 @@ local function handleState(pad)
         state.stopTimer = nil
         M._stopTimer = nil
 
-        if not previous then
-            log("检测到手柄已连接：" .. pad.name)
-            scheduleStart(pad)
-        elseif previous.address ~= pad.address then
-            log("手柄切换：" .. previous.name .. " -> " .. pad.name)
-            scheduleStart(pad)
+        if not previous or previous.address ~= pad.address then
+            log("检测到手柄已连接：%s", pad.name)
+            state.startPending = true
+            state.retries = 2
+            state.verifyAt = hs.timer.absoluteTime() + 2e9
+        end
+        if state.startPending then
+            startXbox()
+        elseif state.verifyAt and not state.pm2Busy and hs.timer.absoluteTime() >= state.verifyAt then
+            state.verifyAt = nil
+            local pid = waitingPid()
+            if pid then startXbox(pid) end
         end
         return
     end
@@ -278,23 +303,25 @@ local function handleState(pad)
     if not previous then return end
 
     state.pad = nil
-    cancel(state.startTimer)
-    state.startTimer = nil
-    M._startTimer = nil
-    log("手柄已断开：" .. previous.name)
+    state.verifyAt = nil
+    state.startPending = false
+    log("手柄已断开：%s", previous.name)
 
     if config.stopOnDisconnect then
         scheduleStop()
     end
 end
 
-local function poll()
+poll = function()
     if state.polling then return end
     state.polling = true
     query(function(pad, failed)
         state.polling = false
-        if failed then return end -- 查询失败不动状态，避免误判断开
+        if failed or M.refresh ~= poll then return end
         handleState(pad)
+        if not pad or state.startPending then
+            M.pollTimer:setNextTrigger(config.connectInterval)
+        end
     end)
 end
 
@@ -313,8 +340,6 @@ cancel(M._loadTimer)
 M._startTimer = nil
 M._stopTimer = nil
 M._loadTimer = nil
-state.startTimer = nil
-state.stopTimer = nil
 
 M.refresh = poll
 
@@ -322,7 +347,8 @@ M.status = function()
     return {
         pad = state.pad and state.pad.name or nil,
         padAddress = state.pad and state.pad.address or nil,
-        startPending = state.startTimer ~= nil,
+        startPending = state.startPending,
+        pm2Busy = state.pm2Busy,
         stopPending = state.stopTimer ~= nil,
     }
 end
@@ -331,11 +357,8 @@ M.pollTimer = hs.timer.doEvery(config.pollInterval, poll)
 
 if config.checkOnLoad then
     -- 加载时补一次检测：手柄已连着但 xbox 没跑时也能拉起来
-    M._loadTimer = hs.timer.doAfter(1, function()
-        M._loadTimer = nil
-        poll()
-    end)
+    poll()
 end
 
 log("已启动：连接手柄时自动启动 " .. config.pm2Name ..
-    (config.stopOnDisconnect and ("，断开 " .. config.stopDelay .. " 秒后停止") or ""))
+    (config.stopOnDisconnect and ("，断开 " .. config.stopDelay .. " 秒后停止") or "，断开后保留待机"))
