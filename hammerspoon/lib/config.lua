@@ -63,6 +63,7 @@ ResizeConfig = {
 MouseSnapConfig = {
     enabled = true,          -- 是否启用
     edgeSize = 24,           -- 左右边缘触发宽度（像素）
+    hysteresis = 6,          -- 命中后允许回退或跨分界线的像素数，设为 0 关闭防抖
     topBand = 4,             -- 鼠标距可用区上沿多少像素内属于顶部区域
     topWindowMargin = 20,    -- 窗口上沿距可用区上沿多少像素内算「到顶」
     cornerRatio = 0.08,      -- 四角区域高度占可用高度的比例（限制在 50~120 像素）

@@ -81,7 +81,18 @@ end
 
 dofile("lib/config.lua")
 margin = {left=0,right=0,top=0,bottom=0,inner=0}
-MouseSnapConfig.preview = false
+local preview, draws = nil, 0
+hs.canvas = {
+    windowLevels = {overlay=1},
+    windowBehaviors = {canJoinAllSpaces=1, stationary=2, ignoresCycle=4},
+    new = function()
+        return {
+            level=noop, behavior=noop, clickActivating=noop, appendElements=noop, show=noop,
+            frame=function(_, target) preview, draws = target, draws+1 end,
+            hide=function() preview=nil end,
+        }
+    end,
+}
 dofile("lib/shortcuts.lua")
 dofile("lib/auto_policy.lua")
 dofile("lib/rectangle.lua")
@@ -139,6 +150,133 @@ assert(p.snapshots[1].frame.w == 986 and p.tags[1].type == 'left-half')
 p.recordAll()
 p.reapplyAll()
 assert(a.bounds.w == 986)
+-- 甩到边缘后才首次采样，甚至在两帧之间松手，也能用快照确认位移。
+local function beginDrag()
+    a.bounds = rect(400,300,800,500)
+    p.userChanged(a)
+    button(true,600,320)
+end
+local function moveTo(x,y)
+    point = {x=x,y=y}
+    a.bounds = rect(x-200,math.max(0,y-20),800,500)
+    advance(0.02)
+end
+local function releaseAt(x,y)
+    button(false,x,y)
+    advance(0.1)
+    assert(not preview and not poll.at)
+end
+beginDrag()
+a.bounds = rect(1798,300,800,500)
+releaseAt(1998,320)
+assert(a.bounds.x == 1000 and a.bounds.w == 1000, '两次采样间快速拖动')
+beginDrag()
+moveTo(25,320)
+assert(not preview, '首次命中不扩大热区')
+moveTo(24,320)
+assert(preview and preview.x == 0 and preview.h == 1200, '到边即时预览')
+local before = draws
+moveTo(29,320)
+moveTo(22,320)
+assert(draws == before and preview, '阈值附近不重复重画')
+releaseAt(29,320)
+assert(a.bounds.x == 0 and a.bounds.w == 1000, '松手与预览一致')
+beginDrag()
+moveTo(1,95)
+assert(preview.h == 600)
+moveTo(1,100)
+assert(preview.h == 600)
+moveTo(1,103)
+assert(preview.h == 1200)
+moveTo(1,93)
+assert(preview.h == 1200)
+moveTo(31,93)
+assert(not preview)
+releaseAt(31,93)
+assert(a.bounds.w == 800, '退出边缘取消吸附')
+-- 贴顶窗口仍允许抓标题栏。顶部 4px 进入，跨分区和松手都使用防抖余量。
+a.bounds = rect(0,0,2000,1200)
+p.userChanged(a)
+button(true,900,20)
+point = {x=665,y=5}
+advance(0.02)
+assert(not preview)
+point = {x=665,y=4}
+advance(0.02)
+assert(preview and preview.x == 0 and preview.w > 1300)
+point = {x=670,y=6}
+advance(0.02)
+assert(preview.x == 0)
+point = {x=674,y=4}
+advance(0.02)
+assert(preview.x > 300)
+releaseAt(665,7)
+assert(a.bounds.x > 300 and a.bounds.w > 1300)
+-- 内容区选文字、标题栏例外滑至侧边、手动缩放均不应吸附。
+a.bounds = rect(0,0,2000,1200)
+p.userChanged(a)
+button(true,900,400)
+point = {x=900,y=2}
+advance(0.02)
+assert(not preview)
+releaseAt(900,2)
+assert(a.bounds.w == 2000)
+button(true,950,20)
+point = {x=900,y=2}
+advance(0.02)
+assert(preview)
+releaseAt(1,320)
+assert(a.bounds.w == 2000)
+beginDrag()
+point = {x=500,y=320}
+advance(0.02)
+a.bounds = rect(1,300,1199,500)
+releaseAt(1,320)
+assert(a.bounds.w == 1199)
+a.bounds = rect(400,60,800,500)
+p.userChanged(a)
+button(true,600,60)
+point = {x=600,y=0}
+a.bounds = rect(400,0,800,560)
+advance(0.02)
+assert(not preview, '上沿缩放不触发标题栏例外')
+releaseAt(600,0)
+assert(a.bounds.h == 560 and p.snapshots[1].frame.h == 560)
+-- 菜单栏内松手时，鼠标在窗口外，窗口则被系统挡在可用区上沿。
+screen.frame = function() return rect(0,25,2000,1175) end
+beginDrag()
+a.bounds = rect(1600,25,800,500)
+releaseAt(1800,0)
+assert(a.bounds.y == 25 and a.bounds.h == 1175 and p.tags[1].type == 'third')
+screen.frame = screen.fullFrame
+-- 旧快照的位置与本次鼠标位移不符时，不据此吸附。
+beginDrag()
+a.bounds = rect(0,300,800,500)
+releaseAt(2,320)
+assert(a.bounds.w == 800)
+-- 首次采样时窗口还没动，下一帧进入热区应立即出现预览。
+beginDrag()
+point = {x=560,y=320}
+advance(0.02)
+moveTo(2,320)
+assert(preview and preview.w == 1000)
+releaseAt(60,320)
+assert(a.bounds.w == 800)
+-- 同一坐标命中两屏拼接线时，属于右屏，不沿用左屏预览。
+local other = {frame=function() return rect(2000,0,1600,1000) end}
+other.fullFrame = other.frame
+hs.screen.allScreens = function() return {screen,other} end
+beginDrag()
+moveTo(1999,320)
+assert(preview.x == 1000)
+moveTo(2000,320)
+assert(preview.x == 2000 and preview.w == 800)
+releaseAt(2000,320)
+assert(a.bounds.x == 2000 and a.bounds.h == 1000)
+hs.screen.allScreens = function() return {screen} end
+
+a.bounds = rect(0,0,986,1200)
+p.userChanged(a)
 button(true,200,10)
 point = {x=300,y=100}
 advance(0.03)
