@@ -1,6 +1,7 @@
 -- ============================================
 -- 手柄连接 hook：蓝牙连上 Pro Controller / Xbox 等手柄时自动启动 xbox
 -- 依赖 blueutil（brew install blueutil）与 pm2
+-- 优先监听系统 HID 插拔，再用 blueutil 确认蓝牙状态；监听不可用时恢复轮询。
 -- 连上时立即检查 pm2，已在运行则交给 concom 的 SDL 热插拔处理。
 -- 下一轮蓝牙检查时，若同一进程仍未发现任何手柄，重启一次恢复 SDL。
 -- 默认断开后保留待机进程，避免每次重连都要重启 Python、SDL 和输入后端。
@@ -30,6 +31,7 @@ local config = {
     ecosystem = "/Users/yangqian/Downloads/concom/ecosystem.config.js",
     blueutil = "/opt/homebrew/bin/blueutil",
 
+    watchdogInterval = 20,   -- 原生监听运行时仅低频复核，防止遗漏热插拔
     pollInterval = 3,         -- 已连接时的检查间隔（秒）
     connectInterval = 0.75,   -- 等待连接时更快发现手柄
     stopOnDisconnect = false, -- 让 concom 自己按 idle_action 待机或退出
@@ -78,6 +80,8 @@ end
 
 local state = {
     pad = nil,          -- 当前连接的手柄 { name, address }
+    watching = false,   -- 原生 HID 监听器已就绪
+    pollAgain = false,  -- 查询期间收到了新事件
     polling = false,    -- blueutil 查询进行中
     pm2Busy = false,    -- pm2 操作进行中
     startPending = false, -- 在下一次成功轮询时补做被占用的启动请求
@@ -313,15 +317,27 @@ local function handleState(pad)
 end
 
 poll = function()
-    if state.polling then return end
+    if state.polling then
+        state.pollAgain = true
+        return
+    end
     state.polling = true
     query(function(pad, failed)
         state.polling = false
-        if failed or M.refresh ~= poll then return end
-        handleState(pad)
-        if not pad or state.startPending then
-            M.pollTimer:setNextTrigger(config.connectInterval)
+        if M.refresh ~= poll then return end
+        if not failed then handleState(pad) end
+        local delay = state.watching and config.watchdogInterval
+            or (state.pad and config.pollInterval or config.connectInterval)
+        if failed then delay = config.pollInterval end
+        if not failed and state.verifyAt then
+            delay = math.min(delay, math.max(0.2, (state.verifyAt - hs.timer.absoluteTime()) / 1e9))
         end
+        if state.startPending then delay = config.connectInterval end
+        if state.pollAgain then
+            state.pollAgain = false
+            delay = 0.05
+        end
+        M.pollTimer:setNextTrigger(delay)
     end)
 end
 
@@ -329,6 +345,57 @@ end
 -- 启动 / 重载
 -- ============================================
 
+-- 监听器只发送设备增减信号。连接早期蓝牙列表可能尚未更新，短暂延后再复核一次。
+local function watchHID()
+    local source = config.ecosystem:gsub("[^/]+$", "engine/hid_watch.sh")
+    if not hs.fs.attributes(source) then return end
+    local task
+    local function changed(attached)
+        if M.refresh ~= poll then return end
+        -- 系统休眠时可能错过断开。唤醒后同一手柄仍需检查 SDL 是否就绪。
+        if attached and state.pad and waitingPid() then
+            state.verifyAt = hs.timer.absoluteTime() + 2e9
+        end
+        poll()
+        cancel(M._settleTimer)
+        M._settleTimer = after(0.5, function()
+            M._settleTimer = nil
+            if M.refresh == poll then poll() end
+        end)
+    end
+    task = hs.task.new("/bin/sh", function(code)
+        if M.refresh ~= poll then return end
+        M.hidWatcher = nil
+        state.watching = false
+        log("HID 监听退出（%s），恢复蓝牙轮询", tostring(code))
+        poll()
+    end, function(_, out)
+        if M.refresh ~= poll then return false end
+        if out and out:find("R", 1, true) then
+            state.watching = true
+            log("已启用 HID 插拔监听")
+            changed()
+        elseif out and out:find("[+-]") then
+            changed(out:find("+", 1, true))
+        end
+        return true
+    end, {source, "--devices"})
+    if task and task:start() then M.hidWatcher = task end
+    M.wakeWatcher = hs.caffeinate.watcher.new(function(event)
+        if event == hs.caffeinate.watcher.systemDidWake then changed(true) end
+    end):start()
+end
+
+if M.hidWatcher then
+    M.hidWatcher:terminate()
+    M.hidWatcher = nil
+end
+if M.wakeWatcher then
+    M.wakeWatcher:stop()
+    M.wakeWatcher = nil
+end
+cancel(M._settleTimer)
+M._settleTimer = nil
 if M.pollTimer then
     M.pollTimer:stop()
     M.pollTimer = nil
@@ -349,11 +416,13 @@ M.status = function()
         padAddress = state.pad and state.pad.address or nil,
         startPending = state.startPending,
         pm2Busy = state.pm2Busy,
+        watchingHID = state.watching,
         stopPending = state.stopTimer ~= nil,
     }
 end
 
 M.pollTimer = hs.timer.doEvery(config.pollInterval, poll)
+watchHID()
 
 if config.checkOnLoad then
     -- 加载时补一次检测：手柄已连着但 xbox 没跑时也能拉起来
