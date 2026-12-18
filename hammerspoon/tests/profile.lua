@@ -80,6 +80,8 @@ local function button(pressed,x,y)
 end
 
 dofile("lib/config.lua")
+dofile("lib/window_utils.lua")
+dofile("lib/window_focus.lua")
 margin = {left=0,right=0,top=0,bottom=0,inner=0}
 local preview, draws = nil, 0
 hs.canvas = {
@@ -263,7 +265,8 @@ assert(preview and preview.w == 1000)
 releaseAt(60,320)
 assert(a.bounds.w == 800)
 -- 同一坐标命中两屏拼接线时，属于右屏，不沿用左屏预览。
-local other = {frame=function() return rect(2000,0,1600,1000) end}
+local other = {id=function() return 2 end, name=function() return 'External' end,
+    frame=function() return rect(2000,0,1600,1000) end}
 other.fullFrame = other.frame
 hs.screen.allScreens = function() return {screen,other} end
 beginDrag()
@@ -273,6 +276,18 @@ moveTo(2000,320)
 assert(preview.x == 2000 and preview.w == 800)
 releaseAt(2000,320)
 assert(a.bounds.x == 2000 and a.bounds.h == 1000)
+-- 窗口仍报告在左屏时，右屏预览、松手和快捷键布局均使用右屏边距。
+displayMargins.External = {left=40, right=20, bottom=60, inner=20}
+beginDrag()
+moveTo(1999,320)
+assert(preview.x == 1000)
+moveTo(2000,320)
+assert(preview.x == 2040 and preview.w == 760 and preview.h == 940)
+releaseAt(2000,320)
+assert(a.bounds.x == 2040 and a.bounds.w == 760 and a.bounds.h == 940)
+applyLayoutMode(a, {type='maximized'}, other)
+assert(a.bounds.x == 2040 and a.bounds.w == 1540 and a.bounds.h == 940)
+displayMargins.External = nil
 hs.screen.allScreens = function() return {screen} end
 
 a.bounds = rect(0,0,986,1200)
@@ -295,7 +310,7 @@ local hidden = 0
 EdgeDock = {
     slots = { [2] = {win=c, winId=3, originalFrame=c.bounds,
         mode={type='free', relX=0,relY=0,relW=0.21,relH=0.37}} },
-    getSlotScreenFrame = screen.frame,
+    getSlotScreenFrame = function() return screen:frame(), screen end,
     hideWindow = function() hidden = hidden + 1 end,
 }
 p.reapplyAll()

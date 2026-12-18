@@ -275,8 +275,8 @@ local function startDockWhenWeChatMainAppears(targetSlot, showWhenReady, preserv
                     if keepPreserved then
                         if preserved.mode then
                             newSlot.mode = preserved.mode
-                            local screen = EdgeDock.getSlotScreenFrame(newSlot)
-                            local target = layoutFrameFor(preserved.mode, screen, newSlot.win)
+                            local screen, targetScreen = EdgeDock.getSlotScreenFrame(newSlot)
+                            local target = layoutFrameFor(preserved.mode, screen, newSlot.win, targetScreen)
                             if target then
                                 newSlot.originalFrame = target
                                 newSlot.currentSize = {w = target.w, h = target.h}

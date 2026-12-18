@@ -33,8 +33,14 @@ local function loadModule(name)
     print("[Config] 模块加载失败 | " .. name .. " | " .. message)
 end
 
+function notify(title, message)
+    hs.notify.new({title = title, informativeText = message}):send()
+end
+
 -- 按依赖顺序加载模块
-loadModule("config")          -- 配置、边距、工具函数
+loadModule("config")          -- 用户配置
+loadModule("window_utils")    -- 边距计算、窗口调整和还原
+loadModule("window_focus")    -- 前台窗口选择和微信主窗口识别
 loadModule("shortcuts")       -- 统一声明快捷键，检查冲突并生成帮助
 loadModule("alert")           -- 统一弹窗（需早于其它模块加载）
 loadModule("auto_policy")     -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）

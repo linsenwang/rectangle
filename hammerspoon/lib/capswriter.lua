@@ -7,48 +7,12 @@
 local M = {}
 local async = AutoPolicy.async
 
--- 鼠标侧键开关由全局配置 lib/config.lua 的 CapsWriterConfig 控制（没配到就视为开启）
-local capsWriterCfg = _G.CapsWriterConfig or {}
-
--- 用户配置
-M.config = {
-    host          = "127.0.0.1",   -- CapsWriter 监听地址
-    port          = 6018,          -- CapsWriter 监听端口
-    triggerButton = 4,             -- 触发录音的鼠标按钮：3=x1(后退), 4=x2(前进)
-    suppress      = true,          -- true=拦截侧键，不让系统触发前进/后退
-    mouseEnabled  = capsWriterCfg.mouseEnabled ~= false,  -- 是否启用鼠标侧键（改 lib/config.lua 的 CapsWriterConfig）
-    alertTimeout  = 0.8,           -- 弹窗显示时长（秒）
-    statusPort    = 6019,          -- 监听 CapsWriter 处理状态回传的 UDP 端口
-    pingTimeout   = 1.5,           -- 探测客户端 PING 回包的最长等待（秒）
-
-    -- 聚焦窗口截图（录音开始时抓一张，供 CapsWriter 的视觉后处理使用）
-    screenshotEnabled = capsWriterCfg.screenshotEnabled ~= false,
-    screenshotDir     = capsWriterCfg.screenshotDir or (os.getenv("HOME") .. "/Library/Caches/CapsWriter"),
-
-    -- 键盘快捷键配置（按住录音，松开停止）
-    keyMods       = Shortcuts.get("dictate").mods,
-    keyTrigger    = Shortcuts.get("dictate").key,
-    keyEnabled    = true,          -- 是否启用键盘快捷键
-
-    -- 客户端自动拉起（改 lib/config.lua 的 CapsWriterConfig）
-    -- macOS 上只有 GUI 应用（Hammerspoon / 终端）拉起的进程才有麦克风权限，
-    -- pm2、登录项等 launchd 服务拉起的进程会被系统静音（峰值恒为 0），所以由这里负责启动。
-    autoStart     = capsWriterCfg.autoStart ~= false,     -- 未运行时是否自动拉起客户端
-    clientPython  = capsWriterCfg.clientPython  or "/Users/yangqian/miniconda3/bin/python",
-    clientScript  = capsWriterCfg.clientScript  or "/Users/yangqian/Downloads/CapsWriter-Offline/core_client.py",
-    clientWorkDir = capsWriterCfg.clientWorkDir or "/Users/yangqian/Downloads/CapsWriter-Offline",
-    clientLog     = capsWriterCfg.clientLog     or "logs/client_stdout.log",  -- 相对 clientWorkDir
-    startTimeout  = capsWriterCfg.startTimeout  or 45,    -- 等待客户端就绪的最长秒数
-
-    -- 远程服务端自动唤起（服务端在另一台机器上，由 pm2 管理）
-    remoteEnabled  = capsWriterCfg.remoteEnabled ~= false,
-    remoteHost     = capsWriterCfg.remoteHost     or "rmsh",
-    remoteProbeHost = capsWriterCfg.remoteProbeHost or "",  -- nc 探测地址；留空则用客户端 PONG 回来的地址
-    remoteService  = capsWriterCfg.remoteService  or "capswriter-server",
-    remoteWorkDir  = capsWriterCfg.remoteWorkDir  or "/home/yangqian/Downloads/CapsWriter-Offline",
-    remotePort     = capsWriterCfg.remotePort     or 6016,
-    remoteTimeout  = capsWriterCfg.remoteTimeout  or 120,
-}
+-- 参数统一维护在 config.lua，录音组合键跟随快捷键表。
+M.config = {}
+for key, value in pairs(CapsWriterConfig) do M.config[key] = value end
+local dictate = Shortcuts.get("dictate")
+M.config.keyMods = dictate.mods
+M.config.keyTrigger = dictate.key
 
 -- 内部状态
 local isRecording = false

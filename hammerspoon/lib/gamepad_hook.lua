@@ -28,7 +28,7 @@ local config = {
     -- 所以经 /usr/bin/env 临时补上 Homebrew 的 PATH 再调用
     pm2Path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     pm2Name = "xbox",
-    ecosystem = "/Users/yangqian/Downloads/concom/ecosystem.config.js",
+    ecosystem = os.getenv("HOME") .. "/Downloads/concom/ecosystem.config.js",
     blueutil = "/opt/homebrew/bin/blueutil",
 
     watchdogInterval = 20,   -- 原生监听运行时仅低频复核，防止遗漏热插拔

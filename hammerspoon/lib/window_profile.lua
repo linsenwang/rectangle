@@ -71,7 +71,7 @@ end
 -- 窗口当前几何是否已经是「该属性应有的样子」（按属性重排时判断要不要动手）
 local function matchesMode(win, mode, screen)
     if not mode or not screen then return false end
-    local target = layoutFrameFor(mode, screen:frame(), win)
+    local target = layoutFrameFor(mode, screen:frame(), win, screen)
     if not target then return false end
     local frame = win:frame()
     if not frame then return false end
@@ -134,18 +134,6 @@ local function screenForRect(rect)
         local f = s:frame()
         if cx >= f.x and cx <= f.x + f.w and cy >= f.y and cy <= f.y + f.h
             and rect.w <= f.w * 2 and rect.h <= f.h * 2 then
-            return s
-        end
-    end
-    return nil
-end
-
--- 在屏幕列表中找出 frame 完全一致的屏幕
-local function screenWithFrame(frame)
-    if not frame then return nil end
-    for _, s in ipairs(hs.screen.allScreens()) do
-        local f = s:frame()
-        if f.x == frame.x and f.y == frame.y and f.w == frame.w and f.h == frame.h then
             return s
         end
     end
@@ -221,13 +209,13 @@ function WindowProfile.resolveDockLayout(win, frame, screen)
         return mode, frame
     end
 
-    local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+    local detected = detectLayoutModeForFrame(frame, max, win, screen) or freeMode(frame, max)
     local chosen = detected
     local finalFrame = frame
     if WindowProfile.isImplausibleMode(detected)
         and WindowProfile.isTrustedMode(existing) then
         chosen = existing
-        local target = layoutFrameFor(chosen, max, win)
+        local target = layoutFrameFor(chosen, max, win, screen)
         if target then
             finalFrame = target
             print(string.format("[WindowProfile] 忽略临时小尺寸 %.0fx%.0f，沿用模式「%s」",
@@ -300,13 +288,13 @@ local function recordDocked(slot, slotIndex, explicit)
         return
     end
 
-    local mode = slot.mode or detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+    local mode = slot.mode or detectLayoutModeForFrame(frame, max, win, screen) or freeMode(frame, max)
 
     -- 槽位里的恢复目标如果是临时小几何，但窗口已有可信的历史模式，
     -- 就按历史模式重算恢复目标，而不是把临时尺寸记成新的属性
     if WindowProfile.isImplausibleMode(mode) and WindowProfile.isTrustedMode(existing) then
         mode = existing
-        local target = layoutFrameFor(mode, max, win)
+        local target = layoutFrameFor(mode, max, win, screen)
         if target then
             slot.originalFrame = target
             slot.currentSize = { w = target.w, h = target.h }
@@ -493,8 +481,8 @@ function WindowProfile.applyDocked(slot, slotIndex)
     if not id then return false end
 
     -- 目标屏幕与 Edge Dock 保持一致：槽位绑定的屏幕，屏幕没了则退回鼠标所在屏幕
-    local targetScreen = screenWithFrame(EdgeDock.getSlotScreenFrame(slot))
-    if not targetScreen then return false end
+    local targetMax, targetScreen = EdgeDock.getSlotScreenFrame(slot)
+    if not targetMax then return false end
 
     -- 参考屏幕：停靠前几何所在的屏幕（可能已经被拔掉），用来换算比例
     local snap = WindowProfile.snapshots[id]
@@ -511,10 +499,10 @@ function WindowProfile.applyDocked(slot, slotIndex)
     if recorded and recorded.pinned then
         mode = recorded
     else
-        mode = slot.mode or recorded or freeMode(slot.originalFrame, refMax or targetScreen:frame())
+        mode = slot.mode or recorded or freeMode(slot.originalFrame, refMax or targetMax)
     end
 
-    local target = layoutFrameFor(mode, targetScreen:frame(), win)
+    local target = layoutFrameFor(mode, targetMax, win, targetScreen)
     if not target then return false end
 
     -- 历史上可能把应用启动时的临时小几何记成了「自由/居中」的小比例。
@@ -530,7 +518,7 @@ function WindowProfile.applyDocked(slot, slotIndex)
         end
         if fallback and fallback ~= mode then
             mode = fallback
-            target = layoutFrameFor(mode, targetScreen:frame(), win) or target
+            target = layoutFrameFor(mode, targetMax, win, targetScreen) or target
             WindowProfile.dockStateDirty = true
             print("[WindowProfile] 槽位「临时小尺寸」属性已替换为「" ..
                 WindowProfile.describe(mode) .. "」")
@@ -662,11 +650,11 @@ function WindowProfile.captureDock(win, frame)
         mode = freeMode(frame, max)
         mode.pinned = true
     else
-        local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+        local detected = detectLayoutModeForFrame(frame, max, win, screen) or freeMode(frame, max)
         -- 临时小几何不覆盖已有可信模式；快照也改用模式重算后的几何
         if WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
             mode = existing
-            finalFrame = layoutFrameFor(mode, max, win) or frame
+            finalFrame = layoutFrameFor(mode, max, win, screen) or frame
         else
             mode = detected
         end

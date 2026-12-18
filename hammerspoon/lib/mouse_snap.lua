@@ -137,7 +137,7 @@ local function collectScreens(win)
                 screen = screen,
                 frame = frame,
                 hitFrame = okFull and full or frame,
-                area = getUsableArea(frame, win),
+                area = getUsableArea(frame, win, screen),
             }
         end
     end
@@ -339,7 +339,7 @@ local function afterDrag(delay, win, fn)
 end
 
 local function applySnap(win, zone, entry)
-    local target = layoutFrameFor(zone, entry.frame, win)
+    local target = layoutFrameFor(zone, entry.frame, win, entry.screen)
     if not target then return end
 
     if not detectLayoutMode(win) then
@@ -454,7 +454,7 @@ local function poll()
     local zone, entry = resolveZone(st, point, now)
     if zone == st.zone and entry == st.entry then return end
     st.zone, st.entry = zone, entry
-    local target = zone and cfg.preview ~= false and layoutFrameFor(zone, entry.frame, st.win)
+    local target = zone and cfg.preview ~= false and layoutFrameFor(zone, entry.frame, st.win, entry.screen)
     if target then showPreview(target) else hidePreview() end
 end
 

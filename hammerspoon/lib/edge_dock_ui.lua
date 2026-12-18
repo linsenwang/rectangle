@@ -173,15 +173,11 @@ return function(EdgeDock)
         return nil
     end
 
-    -- 获取槽位绑定的屏幕 frame（优先使用槽位记录的 screenId，避免跟随鼠标切屏）
+    -- 同时返回屏幕对象，重排时可直接匹配显示器边距，无需再按坐标遍历屏幕。
     function EdgeDock.getSlotScreenFrame(slot)
-        if slot and slot.screenId then
-            local screen = EdgeDock.getScreenById(slot.screenId)
-            if screen then
-                return screen:frame()
-            end
-        end
-        return EdgeDock.getCurrentScreen()
+        local screen = slot and slot.screenId and EdgeDock.getScreenById(slot.screenId)
+            or EdgeDock.getCurrentScreenObject()
+        return screen:frame(), screen
     end
 
     -- 计算小条高度（根据屏幕高度自动分配）

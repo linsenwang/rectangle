@@ -18,9 +18,8 @@ Shortcuts.bind("left", function()
 
     local id = win:id()
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win)
     local frame = win:frame()
-    local m = getAppMargin(win)
     
     -- 计算左侧半屏的参考区域（用于检测当前位置）
     local leftHalfWidth = max.w * 0.5
@@ -62,9 +61,8 @@ Shortcuts.bind("right", function()
 
     local id = win:id()
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win)
     local frame = win:frame()
-    local m = getAppMargin(win)
     
     -- 计算可用宽度
     local usableW = max.w - m.left - m.inner - m.right
@@ -172,8 +170,7 @@ Shortcuts.bind("large", function()
     saveWindowState(win)
     local max = getWinScreen(win)
     local gap = 10  -- 几乎最大化的额外边距
-    local m = getAppMargin(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win)
     setWinFrame(win, hs.geometry.rect(
         max.x + m.left + gap, area.y + gap,
         max.w - m.left - m.right - gap * 2, area.h - gap * 2
@@ -201,8 +198,7 @@ Shortcuts.bind("topLeft", function()
     if not win then return end
     saveWindowState(win)
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win)
     local w = (area.w - m.inner) / 2
     local h = area.h / 2
     setWinFrame(win, hs.geometry.rect(area.x, area.y, w, h))
@@ -214,8 +210,7 @@ Shortcuts.bind("topRight", function()
     if not win then return end
     saveWindowState(win)
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win)
     local w = (area.w - m.inner) / 2
     local h = area.h / 2
     local x = area.x + (area.w + m.inner) / 2
@@ -228,8 +223,7 @@ Shortcuts.bind("bottomLeft", function()
     if not win then return end
     saveWindowState(win)
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win)
     local w = (area.w - m.inner) / 2
     local h = area.h / 2
     local y = area.y + area.h / 2
@@ -242,8 +236,7 @@ Shortcuts.bind("bottomRight", function()
     if not win then return end
     saveWindowState(win)
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win)
     local w = (area.w - m.inner) / 2
     local h = area.h / 2
     local x = area.x + (area.w + m.inner) / 2
@@ -266,9 +259,8 @@ Shortcuts.bind("thirdLeft", function()
     
     local id = win:id()
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win)
     local frame = win:frame()
-    local m = getAppMargin(win)
     
     -- 计算三分之一屏的宽度（扣除中间边距后）
     local thirdW = (area.w - m.inner * 2) / 3
@@ -307,9 +299,8 @@ Shortcuts.bind("thirdRight", function()
     
     local id = win:id()
     local max = getWinScreen(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win)
     local frame = win:frame()
-    local m = getAppMargin(win)
     
     -- 计算三分之一屏的宽度（扣除中间边距后）
     local thirdW = (area.w - m.inner * 2) / 3
@@ -474,10 +465,8 @@ end
 -- 而不是按屏幕像素比例缩放（那会把宽度缩成一个和分栏无关的值）
 local WIDTH_FRACTIONS = { 0.5, 2/3, 5/6 }
 
-local function widthModeFor(frame, max, win)
-    local m = getAppMargin(win)
-    local area = getUsableArea(max, win)
-    local usableW = max.w - m.left - m.right - m.inner
+local function widthModeFor(frame, area, m)
+    local usableW = area.w - m.inner
     local thirdW = (area.w - m.inner * 2) / 3
     if approx(frame.w, thirdW, 30) then return { type = "third" } end
     for _, ratio in ipairs(WIDTH_FRACTIONS) do
@@ -490,10 +479,10 @@ end
 -- @param frame 窗口 frame
 -- @param max 屏幕 frame
 -- @param win 窗口（用于取应用 / 显示器边距）
-function detectLayoutModeForFrame(frame, max, win)
+-- @param targetScreen 可选，按目标屏幕计算边距
+function detectLayoutModeForFrame(frame, max, win, targetScreen)
     if not frame or not max then return nil end
-    local m = getAppMargin(win)
-    local area = getUsableArea(max, win)
+    local area, m = getUsableArea(max, win, targetScreen)
 
     -- 1. 最大化（应用边距）
     if approx(frame.x, area.x, 10) and approx(frame.y, area.y, 10) and
@@ -550,7 +539,7 @@ function detectLayoutModeForFrame(frame, max, win)
         -- 必须在「居中」之前返回，否则过渡几何（高度差 = 顶部缺口）会被
         -- 误记成 relH < 1 的居中，之后永远长不回全高。
         local fullHeight = fullHeightModeFor(frame, max)
-        local wm = widthModeFor(frame, max, win)
+        local wm = widthModeFor(frame, area, m)
         if wm then fullHeight.widthMode = wm end
         return fullHeight
     end
@@ -588,7 +577,7 @@ function detectLayoutModeForFrame(frame, max, win)
     --    （例如「全高 + 宽 1/3」：跨屏时宽度重算成新屏幕的三分之一，而不是按比例缩放）
     if isFullHeight then
         local mode = fullHeightModeFor(frame, max)
-        local wm = widthModeFor(frame, max, win)
+        local wm = widthModeFor(frame, area, m)
         if wm then mode.widthMode = wm end
         return mode
     end
@@ -600,16 +589,16 @@ end
 function detectLayoutMode(win)
     local screen = win:screen()
     if not screen then return nil end
-    return detectLayoutModeForFrame(win:frame(), screen:frame(), win)
+    return detectLayoutModeForFrame(win:frame(), screen:frame(), win, screen)
 end
 
 -- 计算某种布局模式在指定屏幕上的 frame（只计算不移动窗口，Edge Dock 槽位窗口也用它）
 -- @param max 屏幕 frame
 -- @param win 窗口（用于取应用 / 显示器边距）
-function layoutFrameFor(mode, max, win)
+-- @param targetScreen 可选，按目标屏幕计算边距
+function layoutFrameFor(mode, max, win, targetScreen)
     if not mode or not max then return nil end
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win, targetScreen)
 
     if mode.type == "maximized" then
         return hs.geometry.rect(area.x, area.y, area.w, area.h)
@@ -650,7 +639,7 @@ function layoutFrameFor(mode, max, win)
         -- 没有分栏信息时才退回屏幕像素比例
         local newW
         if mode.widthMode then
-            local wm = layoutFrameFor(mode.widthMode, max, win)
+            local wm = layoutFrameFor(mode.widthMode, max, win, targetScreen)
             if wm and wm.w and wm.w > 0 then newW = wm.w end
         end
         newW = newW or max.w * mode.relW
@@ -682,7 +671,7 @@ end
 
 -- 在新屏幕上应用布局模式（window_profile 按窗口属性重排时也会调用）
 function applyLayoutMode(win, mode, screen)
-    local frame = layoutFrameFor(mode, screen:frame(), win)
+    local frame = layoutFrameFor(mode, screen:frame(), win, screen)
     if frame then setWinFrame(win, frame) end
 end
 
@@ -769,7 +758,7 @@ local currentFocusedWindow = nil
 -- 监听焦点变化，记录上一个焦点窗口，并让 focusedWindow 缓存失效
 local swapFilter = hs.window.filter.new(true)
 swapFilter:subscribe(hs.window.filter.windowFocused, function(win)
-    -- 焦点变化时使 hs.window.focusedWindow 缓存失效（定义于 config.lua）
+    -- 焦点变化时使 hs.window.focusedWindow 缓存失效（定义于 window_focus.lua）
     if _G.invalidateFocusedWindowCache then
         _G.invalidateFocusedWindowCache()
     end
@@ -810,8 +799,7 @@ end
 -- 坐标基于可用区域，并保证窗口不会越出可用区域
 local function positionForMode(mode, max, win, w, h)
     if not mode or not max then return nil end
-    local area = getUsableArea(max, win)
-    local m = getAppMargin(win)
+    local area, m = getUsableArea(max, win)
     local t = mode.type
     local x, y = area.x, area.y
 

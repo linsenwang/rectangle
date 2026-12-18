@@ -303,7 +303,7 @@ return function(EdgeDock)
                             print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复成功: " .. item.appName .. ", newWinId=" .. tostring(targetWin:id()))
 
                             -- 使用槽位记录的屏幕，避免启动时小条/窗口被放到错误显示器
-                            local screen = EdgeDock.getSlotScreenFrame(item)
+                            local screen, targetScreen = EdgeDock.getSlotScreenFrame(item)
 
                             -- 恢复 originalFrame
                             local frame = hs.geometry.rect(
@@ -337,7 +337,7 @@ return function(EdgeDock)
                                     end
                                 end
                                 if mode then
-                                    local target = layoutFrameFor(mode, screen, targetWin)
+                                    local target = layoutFrameFor(mode, screen, targetWin, targetScreen)
                                     if target then frame = target end
                                     -- 属性表与槽位保持一致，后续记录/换屏都从这个属性出发
                                     WindowProfile.tags[targetWin:id()] = mode

@@ -264,133 +264,48 @@ TilingConfig = {
 
 ## 配置中心
 
-窗口边距、槽位和通知选项集中在 `hammerspoon/lib/config.lua`，快捷键见 `hammerspoon/lib/shortcuts.lua`。
+日常修改集中在两个文件。
 
-### 配置文件结构
+| 文件 | 可以调整的内容 |
+| --- | --- |
+| `hammerspoon/lib/config.lua` | 窗口边距、鼠标吸附、平铺、Edge Dock、CapsWriter、通知、键盘锁和自动关闭 |
+| `hammerspoon/lib/shortcuts.lua` | 快捷键组合、帮助面板的分组和说明 |
 
-```lua
--- ============================================
--- 1. 修饰键配置
--- ============================================
-mash = {"ctrl", "alt"}           -- 主修饰键
-mashShift = {"ctrl", "alt", "shift"}  -- 带 Shift 的修饰键
+本机脚本路径以当前用户的主目录为起点，布局和停靠状态保存在 Hammerspoon 的配置目录。CapsWriter 的远程主机和工作目录在 `CapsWriterConfig` 中单独指定。
 
--- ============================================
--- 2. 边距配置（四层优先级）
--- ============================================
-margin              -- 全局默认边距
-appMargins          -- 应用特定边距
-displayMargins      -- 显示器特定边距
-appDisplayMargins   -- 应用+显示器组合配置（最高优先级）
-
--- ============================================
--- 3. Edge Dock 配置
--- ============================================
-EdgeDockConfig = {
-    maxSlots = 7,       -- 槽位数量
-    barWidth = 3,       -- 小条宽度
-    colors = {...},     -- 深色/浅色模式颜色
-    knownAppColors = {...},  -- 应用图标颜色
-}
-
--- ============================================
--- 4. 窗口平铺配置
--- ============================================
-TilingConfig = {
-    spacing = 0,          -- 窗口间距（负数表示重叠）
-    mode = "single",      -- 平铺模式
-    layout = "row",       -- 排布方式："row" 一排左右铺开 / "grid" 网格
-    targetAspect = 1.6,   -- layout = "grid" 时的单元格理想宽高比
-    minWindowWidth = 600, -- 单元格窄于该值时自动改用负间距；0 表示关闭
-}
-
--- ============================================
--- 5. 自动停靠配置
--- ============================================
-AutoDockConfig = {
-    ["Music"] = 4,  -- 应用名 = 槽位编号
-}
-
--- ============================================
--- 6. 显示器布局记忆配置
--- ============================================
-DisplayLayoutConfig = {
-    stateFile = "display_layouts.json",
-}
-```
+窗口的边距计算、调整和还原由 `lib/window_utils.lua` 处理，前台窗口和微信主窗口的选择由 `lib/window_focus.lua` 处理。编辑后可在 Hammerspoon 控制台运行 `ReloadChecked()` 预检并重载。
 
 ## 边距配置
 
-窗口布局会自动留出边距，支持**全局默认**、**应用特定**、**显示器特定**以及**应用+显示器组合**四种层级的配置。
-
-### 全局默认边距
-
-在 `config.lua` 中修改：
+在 `lib/config.lua` 的 `margin` 中设置默认边距。其余三张表只写需要调整的字段，正数增加边距，负数减小边距。每个字段的最终值等于**默认值 + 显示器增量 + 应用增量 + 应用与显示器组合增量**。
 
 ```lua
 margin = {
-    left = 20,   -- 左侧边距（距离屏幕左边缘）
-    right = 20,  -- 右侧边距（距离屏幕右边缘）
-    inner = 30,  -- 中间边距（窗口之间的空隙）
+    left = 10, right = 10, top = 0, bottom = 0,
+    inner = 40,  -- 分屏窗口之间的间距
 }
-```
 
-### 应用特定边距
-
-为特定应用设置不同的边距（如 Chrome 有侧栏需要更大的左边距）：
-
-```lua
 appMargins = {
-    ["Google Chrome"] = { left = 80, right = 11, inner = 40 },
-    ["Safari"] = { left = 20, right = 11, inner = 40 },
-    ["Code"] = { left = 60, right = 11, inner = 40 },
+    ["Google Chrome"] = { right = 100 },
+    ["NetNewsWire"] = { left = -10, right = 50 },
 }
-```
 
-应用名支持大小写不敏感匹配。
-
-### 显示器特定边距
-
-为不同显示器设置边距（如外接大屏使用更大的边距）：
-
-```lua
+-- 以下是可选示例。默认没有为特定屏幕增加边距。
 displayMargins = {
-    -- 通过屏幕名称匹配
-    ["Built-in Retina Display"] = { left = 11, right = 11, inner = 40 },
-    ["DELL U2723QE"] = { left = 20, right = 20, inner = 50 },
-    
-    -- 通过屏幕ID匹配（格式：screen_ID）
-    ["screen_69731840"] = { left = 15, right = 15, inner = 45 },
+    ["Mi Monitor"] = { bottom = 160 },
+    ["screen_69731840"] = { left = 5, right = 5, inner = 5 },
 }
-```
 
-**获取屏幕信息**：按 `⌃⌥⌘ I` 查看当前所有屏幕的名称和ID。
-
-### 应用+显示器组合配置（最高优先级）
-
-针对特定应用在特定显示器上的边距：
-
-```lua
 appDisplayMargins = {
     ["Google Chrome"] = {
-        ["Built-in Retina Display"] = { left = 60, right = 11, inner = 40 },
-        ["DELL U2723QE"] = { left = 100, right = 20, inner = 50 },
-        ["screen_69731840"] = { left = 80, right = 11, inner = 40 },
-    },
-    ["Safari"] = {
-        ["DELL U2723QE"] = { left = 30, right = 20, inner = 50 },
+        ["Mi Monitor"] = { right = -50 },
     },
 }
 ```
 
-### 优先级
+按上面的示例，Chrome 在 Mi Monitor 上的右边距为 `10 + 100 - 50 = 60`，底边距为 `160`。在没有单独设置的屏幕上，Chrome 的右边距为 `110`，底边距为 `0`。
 
-边距配置的优先级（从高到低）：
-
-1. **应用+显示器组合配置** (`appDisplayMargins`)
-2. **应用特定配置** (`appMargins`)
-3. **显示器特定配置** (`displayMargins`)
-4. **全局默认配置** (`margin`)
+应用名匹配时忽略大小写。按 `⌃⌥⌘ I` 查看屏幕名称、ID 和当前窗口的实际边距。同一张表中，屏幕先按名称精确匹配，再匹配 `screen_<ID>`，最后尝试忽略名称大小写。每层只使用第一条匹配的规则。
 
 ## Edge Dock 配置
 
@@ -399,12 +314,12 @@ appDisplayMargins = {
 ```lua
 EdgeDockConfig = {
     maxSlots = 7,       -- 最大槽位数（1-9）
-    barWidth = 3,       -- 小条宽度
+    barWidth = 4,       -- 小条宽度
     topMargin = 6,      -- 顶部边距
     bottomMargin = 6,   -- 底部边距
     barGap = 10,        -- 小条间距
     hideDelay = 0,      -- 自动收起延迟（秒）
-    centeredPause = true,  -- 居中后暂停检测
+    saveWindowSize = false, -- 解除停靠时保留当前大小
     
     -- 鼠标触发范围
     triggerRange = {
@@ -447,9 +362,9 @@ knownAppColors = {
 
 ```lua
 AutoDockConfig = {
-    ["Music"] = 4,    -- Apple Music 打开时自动停靠到槽位 4
+    ["Music"] = 5,    -- Apple Music 打开时自动停靠到槽位 5
     ["WeChat"] = 1,   -- 微信打开时自动停靠到槽位 1
-    ["Safari"] = 2,   -- Safari 打开时自动停靠到槽位 2
+    -- ["Safari"] = 2,  -- 可选示例
 }
 ```
 
