@@ -1,4 +1,6 @@
 -- Edge Dock 状态保存与异步恢复
+local StateFile = require("state_file")
+
 return function(EdgeDock)
     local after = EdgeDock.after
 
@@ -23,19 +25,13 @@ return function(EdgeDock)
             end
         end
 
-        -- 如果有异常窗口且不是休眠前的保存，尝试读取之前的状态来保留正确的 winId
+        -- 暂时失联的窗口可沿用上一次成功保存的 ID。
         local previousState = {}
         if hasInvalidWindow then
-            local file = io.open(EDGEDOCK_STATE_FILE, "r")
-            if file then
-                local content = file:read("*all")
-                file:close()
-                local ok, decoded = pcall(function() return hs.json.decode(content) end)
-                if ok and decoded then
-                    for _, item in ipairs(decoded) do
-                        previousState[item.slotIndex] = item
-                    end
-                    print(prefix .. " [SAVE_STATE] 已读取之前保存的状态用于恢复异常槽位")
+            local saved = StateFile.read(EDGEDOCK_STATE_FILE)
+            for _, item in ipairs(saved or {}) do
+                if type(item) == "table" and type(item.slotIndex) == "number" then
+                    previousState[item.slotIndex] = item
                 end
             end
         end
@@ -135,41 +131,21 @@ return function(EdgeDock)
             ::continue::
         end
 
-        -- 原子写入：先写 *.tmp，再 rename，避免写入中途崩溃留下半个 JSON
-        local tmpFile = EDGEDOCK_STATE_FILE .. ".tmp"
-        local file = io.open(tmpFile, "w")
-        if file then
-            file:write(hs.json.encode(state))
-            file:close()
-            os.rename(tmpFile, EDGEDOCK_STATE_FILE)
-            print(prefix .. " [SAVE_STATE] 完成: " .. #state .. " 个窗口已保存到 " .. EDGEDOCK_STATE_FILE)
-            -- 打印详细保存信息
-            for _, item in ipairs(state) do
-                print(prefix .. " [SAVE_STATE]   槽位 " .. item.slotIndex .. ": app=" .. item.appName .. ", winId=" .. tostring(item.winId) .. ", title=[" .. tostring(item.winTitle) .. "]")
-            end
-        else
-            print(prefix .. " [SAVE_STATE] 错误: 无法写入文件 " .. EDGEDOCK_STATE_FILE)
+        local saved, err = StateFile.write(EDGEDOCK_STATE_FILE, state)
+        if not saved then
+            print(prefix .. " [SAVE_STATE] 保存失败: " .. tostring(err))
+            return false
         end
+        print(prefix .. " [SAVE_STATE] 已保存 " .. #state .. " 个窗口")
+        return true
     end
 
     -- 从文件恢复 Edge Dock 状态
     function EdgeDock.restoreState()
         local prefix = EdgeDock.logPrefix()
-        local file = io.open(EDGEDOCK_STATE_FILE, "r")
-        if not file then
-            print(prefix .. " [RESTORE_STATE] 没有找到状态文件: " .. EDGEDOCK_STATE_FILE)
-            -- 标记启动完成
-            EdgeDock._startupComplete = true
-            return
-        end
-
-        local content = file:read("*all")
-        file:close()
-
-        local ok, state = pcall(function() return hs.json.decode(content) end)
-        if not ok or type(state) ~= "table" or #state == 0 then
-            print(prefix .. " [RESTORE_STATE] 状态文件解析失败或为空")
-            -- 标记启动完成
+        local state, err = StateFile.read(EDGEDOCK_STATE_FILE)
+        if not state or #state == 0 then
+            if err then print(prefix .. " [RESTORE_STATE] " .. err) end
             EdgeDock._startupComplete = true
             return
         end

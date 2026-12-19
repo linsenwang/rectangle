@@ -13,6 +13,7 @@
 --       这样重载配置时不会把通知中心里已有的旧通知再触发一遍。
 -- 配置见 config.lua 的 NotificationWatchConfig
 
+local StateFile = require("state_file")
 local NC_BUNDLE_ID = "com.apple.notificationcenterui"
 local NC_APP_NAME = "Notification Center"
 
@@ -302,14 +303,12 @@ end
 -- ============================================
 
 local function saveState()
-    local file = io.open(STATE_FILE, "w")
-    if not file then return end
-    local ok, encoded = pcall(function() return hs.json.encode({ seen = seenOrder }) end)
-    if ok and encoded then
-        file:write(encoded)
+    local saved, err = StateFile.write(STATE_FILE, { seen = seenOrder })
+    if saved then
+        stateDirty = false
+    else
+        log("通知记录保存失败: %s", tostring(err))
     end
-    file:close()
-    stateDirty = false
 end
 
 -- 写盘去抖：一批通知进来只写一次
@@ -337,13 +336,8 @@ local function markSeen(key)
 end
 
 local function loadState()
-    local file = io.open(STATE_FILE, "r")
-    if not file then return end
-    local content = file:read("*a")
-    file:close()
-
-    local ok, data = pcall(function() return hs.json.decode(content) end)
-    if not ok or type(data) ~= "table" or type(data.seen) ~= "table" then return end
+    local data = StateFile.read(STATE_FILE)
+    if not data or type(data.seen) ~= "table" then return end
 
     local restored = 0
     for _, key in ipairs(data.seen) do

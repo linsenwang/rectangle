@@ -110,7 +110,7 @@ local function enhancedElement(app)
 end
 
 function setWinFrame(win, rect, userAction)
-    if not win or not win.isStandard or not windowIsStandard(win) then return end
+    if not win or not win.isStandard or not windowIsStandard(win) then return false end
 
     local ax = enhancedElement(win:application())
     local ok, err = pcall(function()
@@ -126,7 +126,7 @@ function setWinFrame(win, rect, userAction)
     end
     if not ok then
         print("[setWinFrame] 设置窗口 frame 失败: " .. tostring(err))
-        return
+        return false
     end
     if WindowProfile and WindowProfile.touch then
         -- 快捷键同步调用；鼠标吸附异步执行，显式传入 userAction。
@@ -135,6 +135,17 @@ function setWinFrame(win, rect, userAction)
         else
             WindowProfile.touch(win)
         end
+    end
+    return true
+end
+
+-- 槽位可能不连续。平铺、手动布局和自动重排必须识别同一组停靠窗口。
+function dockSlotOf(win)
+    if not win or not EdgeDock or not EdgeDock.slots then return nil end
+    local id = win:id()
+    if not id or id <= 0 then return nil end
+    for index, slot in pairs(EdgeDock.slots) do
+        if slot.winId == id then return slot, index end
     end
 end
 
@@ -172,8 +183,7 @@ end
 function restoreWindow(win)
     if not win then return end
     local id = win:id()
-    if id and windowHistory[id] then
-        setWinFrame(win, windowHistory[id])
+    if id and windowHistory[id] and setWinFrame(win, windowHistory[id]) then
         windowHistory[id] = nil
         cycleState[id] = nil       -- 清除循环状态
         thirdCycleState[id] = nil  -- 清除三分屏循环状态
@@ -182,6 +192,11 @@ end
 
 -- 清理已关闭窗口的状态，避免长会话内存无限累积
 function cleanupWindowState()
+    marginCache = {}
+    standardCache = {}
+    axUiStateCache = {}
+    if not (next(windowHistory) or next(cycleState) or next(thirdCycleState)) then return end
+
     local allWindows = hs.window.allWindows()
     local validIds = {}
     for _, win in ipairs(allWindows) do
@@ -205,11 +220,6 @@ function cleanupWindowState()
     prune(windowHistory, "windowHistory")
     prune(cycleState, "cycleState")
     prune(thirdCycleState, "thirdCycleState")
-
-    -- 清理短期缓存（边距 / isStandard），避免窗口大量开闭后无限增长
-    marginCache = {}
-    standardCache = {}
-    axUiStateCache = {}
 end
 
 -- 每 60 秒清理一次历史状态

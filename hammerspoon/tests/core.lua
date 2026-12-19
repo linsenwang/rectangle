@@ -44,7 +44,7 @@ local keys=dofile("lib/shortcuts.lua")
 assert(#keys.problems==0)
 for i=1,7 do keys.bind("dock"..i, function() end) end
 assert(keys.help()[1].items[1][1]=="⌃⌥ 1~7")
-assert(keys.get("bottomRight").label=="⌃⌥⇧ 2" and keys.get("dictate").label=="⌃ 空格")
+assert(keys.get("bottomRight").label=="⌃⌥⇧ 2" and keys.get("dictate").label=="⇧ →")
 local handle=keys.bind("left",function() assert(keys.inCallback) error("mock") end)
 assert(not pcall(handle.press) and not keys.inCallback)
 assert(not keys.bind("left", function() end) and #keys.problems==1)

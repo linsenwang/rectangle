@@ -83,12 +83,15 @@ assert(hs.window.focusedWindow() == main)
 local touches = 0
 WindowProfile = { touch = function() touches = touches + 1 end }
 win.setFrame = function() error("mock setFrame") end
-setWinFrame(win, {})
-assert(ax.AXEnhancedUserInterface and touches == 0)
+windowHistory[11] = {}
+restoreWindow(win)
+assert(windowHistory[11] and ax.AXEnhancedUserInterface and touches == 0)
 win.setFrame = function(_, _, duration) assert(not ax.AXEnhancedUserInterface and duration == 0) end
-setWinFrame(win, {})
-assert(ax.AXEnhancedUserInterface and touches == 1)
+restoreWindow(win)
+assert(not windowHistory[11] and ax.AXEnhancedUserInterface and touches == 1)
 windowHistory[11], cycleState[11], thirdCycleState[11] = {}, {}, {}
 windowStateCleanupTimer.fire()
 assert(not windowHistory[11] and not cycleState[11] and not thirdCycleState[11])
+hs.window.allWindows = function() error("无历史记录时不应遍历窗口") end
+windowStateCleanupTimer.fire()
 print("config OK")

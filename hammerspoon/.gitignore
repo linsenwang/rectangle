@@ -1,2 +1,9 @@
 # clang 编译产物，由 lib/night_shift.lua 首次加载时自动生成
 bin/nightshift
+
+# 本机工作区布局、临时状态和调试文件
+/layout_*.json
+/*.json.tmp
+*.log
+*.bak
+.DS_Store

@@ -91,21 +91,6 @@ local function isManaged(win)
     return true
 end
 
--- 窗口所在的 Edge Dock 槽位（不在槽位里返回 nil）
-local function dockSlotOf(win)
-    if not EdgeDock or not EdgeDock.slots then return nil end
-    local id = win:id()
-    if not id then return nil end
-    local maxSlots = (EdgeDock.config and EdgeDock.config.maxSlots) or 9
-    for i = 1, maxSlots do
-        local slot = EdgeDock.slots[i]
-        if slot and slot.winId == id then
-            return slot, i
-        end
-    end
-    return nil
-end
-
 -- 取槽位对应的窗口对象
 local function slotWindow(slot)
     if not slot then return nil end

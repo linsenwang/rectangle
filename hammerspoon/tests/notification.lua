@@ -46,7 +46,16 @@ dofile("lib/auto_policy.lua")
 AutoPolicy.async.run=function(_, _, cb) runs=runs+1 cb(0) end
 NotificationWatchConfig={appNames={"QQ"},keywords={"签到"},command="mock",healthCheckInterval=0}
 VerificationCodeConfig={appNames={"信息"},pasteDelay=0}
-io.open = function() return nil end
+local saves = 0
+package.loaded.state_file = {
+    read = nop,
+    write = function(_, data)
+        assert(#data.seen > 0)
+        saves = saves + 1
+        if saves == 1 then return nil, "mock" end
+        return true
+    end,
+}
 dofile("lib/notification_watch.lua")
 local id = 0
 local function banner(text)
@@ -82,7 +91,12 @@ banner("QQ，签到")
 assert(runs==1)
 field=element({AXRole="AXTextField"})
 banner("信息, 验证码 890123")
+for _, timer in ipairs(timers) do
+    if timer.delay == 2 and not timer.stopped then timer.fn() end
+end
+assert(saves == 1)
 NotificationWatch.stop()
+assert(saves == 2, "写入失败后停止监听时重试")
 fire()
 assert(sent==1)
 assert(not table.concat(output):match("%d%d%d%d") and not table.concat(output):find("QQ音乐"))
