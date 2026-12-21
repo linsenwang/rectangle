@@ -3,6 +3,11 @@
 -- ============================================
 
 local Feedback = require("feedback")
+local Layout = require("tile_layout")
+
+local function show(message, detail)
+    Feedback.show(nil, message, {channel = "tiling", timeout = 1.5, detail = detail})
+end
 
 WindowTiling = {
     originalLayouts = {},
@@ -27,9 +32,10 @@ local function isChromeAppWindow(win)
         and bundleID:find("com.google.Chrome.app.", 1, true) == 1
 end
 
--- 严格的窗口过滤：排除辅助窗口、对话框、无标题窗口等
+-- 第二个返回值标记暂时不可平铺的窗口，以便保留它的撤销记录。
 local function eligibleFrame(win)
     if not win or not win:isStandard() or dockSlotOf(win) then return nil end
+    if not win:isVisible() or win:isFullScreen() then return nil, true end
 
     -- 排除无标题窗口（很多辅助窗口没有标题）；Chrome App / PWA 是例外
     local title = win:title()
@@ -66,7 +72,7 @@ function WindowTiling.cycleMode()
     local nextIdx = currentIdx % #modes + 1
     WindowTiling.config.mode = modes[nextIdx]
 
-    Feedback.show("✅", modeNames[WindowTiling.config.mode], { timeout = 1.5 })
+    show(modeNames[WindowTiling.config.mode])
 end
 
 -- 获取平铺用的屏幕区域
@@ -124,7 +130,7 @@ local function round(v)
 end
 
 -- 计算行列数：
---   layout = "row"（默认）：所有窗口左右排成一排
+--   layout = "row"：所有窗口左右排成一排
 --   layout = "grid"：按单元格宽高比（TilingConfig.targetAspect）铺成网格
 function WindowTiling.calcGrid(count, area)
     if count <= 0 then return 0, 0 end
@@ -158,10 +164,14 @@ function WindowTiling.calcGrid(count, area)
 end
 
 -- 计算一组窗口在区域内的目标矩形（纯计算，方便单独验证布局）
--- 单元格宽度小于 TilingConfig.minWindowWidth 时，间距自动变负（相邻窗口重叠），
+-- 仅旧版 row / grid 在单元格宽度小于 TilingConfig.minWindowWidth 时自动重叠，
 -- 让窗口尽量保持 minWindowWidth 的宽度；最后一行不满时整行居中。
 -- @return rects（与窗口一一对应）, 本区域实际用到的最小间距（负数表示重叠）
-function WindowTiling.layoutRects(count, area, spacing)
+function WindowTiling.layoutRects(count, area, spacing, alternate)
+    if WindowTiling.config.layout == "auto" then
+        return Layout.rects(count, area, WindowTiling.config, spacing, alternate)
+    end
+
     spacing = spacing or 0
     local rects = {}
     if count <= 0 then return rects, spacing end
@@ -210,119 +220,132 @@ function WindowTiling.layoutRects(count, area, spacing)
     return rects, usedSpacing
 end
 
--- 间距说明文字：自动重叠 / 手动间距 / 无间距
-local function spacingText(baseSpacing, usedSpacing)
-    if usedSpacing and usedSpacing < baseSpacing - 0.5 then
-        return " (宽度不足，自动重叠 " .. round(-usedSpacing) .. "px)"
-    end
-    if baseSpacing ~= 0 then
-        return " (间距: " .. baseSpacing .. "px)"
-    end
-    return ""
-end
-
--- 在指定区域内平铺一组窗口（内部辅助函数）
--- @param windows 窗口列表
--- @param area 区域 {x, y, w, h}
--- @param spacing 间距
--- @return 本区域实际用到的最小间距（负数表示自动重叠）
-function WindowTiling._tileInArea(windows, area, spacing)
-    local rects, usedSpacing = WindowTiling.layoutRects(#windows, area, spacing)
-
-    for i, win in ipairs(windows) do
-        local r = rects[i]
-        if r then
-            setWinFrame(win, hs.geometry.rect(r.x, r.y, r.w, r.h))
+-- 先分组再统一计算，保证三种显示器模式使用相同的排序、间距和写入处理。
+local function groupsFor(windows, areas, mode, key)
+    if mode == "single" then
+        local screen
+        if key == DEV then
+            screen = hs.mouse.getCurrentScreen()
+            if not screen then return nil, "无法获取鼠标所在显示器" end
+        else
+            screen = hs.screen.mainScreen() or areas[1].screen
         end
+        return {{windows = windows, area = screen:frame()}}
     end
+    if mode == "perScreen" then
+        return WindowTiling.groupWindowsByScreen(windows, areas)
+    end
+    if mode ~= "multi" then return nil, "未知的平铺模式" end
 
-    return usedSpacing
-end
-
--- 多显示器均分平铺（内部辅助函数）
--- @param windows 窗口列表
--- @param areas 区域列表
--- @param spacing 间距
--- @return 实际用到的最小间距（负数表示自动重叠）
-function WindowTiling._tileMulti(windows, areas, spacing)
-    if #areas == 0 then return spacing end
-    -- 余数分给前几块屏幕，例如 4 个窗口和 3 块屏幕分成 2 + 1 + 1。
+    local groups = {}
     local base, extra = #windows // #areas, #windows % #areas
-    local first, usedSpacing = 1, spacing
+    local first = 1
     for index, area in ipairs(areas) do
         local size = base + (index <= extra and 1 or 0)
         if size == 0 then break end
-        local group = {}
-        for i = first, first + size - 1 do group[#group + 1] = windows[i] end
+        local members = {}
+        for i = first, first + size - 1 do members[#members + 1] = windows[i] end
+        groups[index] = {windows = members, area = area}
         first = first + size
-        usedSpacing = math.min(usedSpacing, WindowTiling._tileInArea(group, area, spacing))
     end
-    return usedSpacing
+    return groups
 end
 
--- 三种入口共用过滤、快照和分屏逻辑。筛选时读取的 frame 直接用于还原。
-local function tileWindows(candidates, key, title, label, spacing)
-    spacing = spacing or WindowTiling.config.spacing
-    local windows, original = {}, {}
+-- 连按只作用于同一批窗口。首次平铺前的位置同时用作排序依据，避免系统枚举顺序变化导致换位。
+local function collect(candidates, previous, focusedId)
+    local saved, original, windows, seen, inactive = {}, {}, {}, {}, {}
+    for i, item in ipairs(previous or {}) do saved[item.id] = i end
+    local same = previous and previous.activeCount ~= nil
     for _, win in ipairs(candidates) do
-        local frame = eligibleFrame(win)
-        local id = frame and win:id()
-        local app = id and id > 0 and win:application()
-        if app then
-            windows[#windows + 1] = win
-            original[#original + 1] = {id = id, frame = frame, pid = app:pid()}
-        end
-    end
-    if #windows == 0 then return notify("平铺失败", "没有找到可平铺的窗口") end
-    if #windows == 1 then return notify("平铺提示", "只有1个窗口，无需平铺") end
-
-    local areas = WindowTiling.getTilingAreas()
-    if #areas == 0 then return notify("平铺失败", "未找到显示器") end
-    local mode = #areas == 1 and "single" or WindowTiling.config.mode
-    local usedSpacing, distribution = spacing, ""
-    if mode == "single" then
-        local area = areas[1]
-        if key == DEV then
-            local screen = hs.mouse.getCurrentScreen()
-            if not screen then return notify("平铺失败", "无法获取鼠标所在显示器") end
-            area = screen:frame()
-        end
-        usedSpacing = WindowTiling._tileInArea(windows, area, spacing)
-    elseif mode == "multi" then
-        title = title .. " [多显示器均分]"
-        usedSpacing = WindowTiling._tileMulti(windows, areas, spacing)
-    elseif mode == "perScreen" then
-        title = title .. " [各屏独立]"
-        local counts = {}
-        for _, group in pairs(WindowTiling.groupWindowsByScreen(windows, areas)) do
-            if #group.windows > 0 then
-                counts[#counts + 1] = #group.windows
-                local gap = WindowTiling._tileInArea(group.windows, group.area, spacing)
-                usedSpacing = math.min(usedSpacing, gap)
+        local id = win:id()
+        if id and id > 0 and not seen[id] then
+            seen[id] = win
+            local frame, hidden = eligibleFrame(win)
+            local index = saved[id]
+            local old = index and previous[index]
+            local app = frame and win:application()
+            if app then
+                local pid = app:pid()
+                if not old or old.pid ~= pid then
+                    same = false
+                    old = {id = id, frame = frame, pid = pid}
+                elseif same and index > previous.activeCount then
+                    same = false
+                end
+                original[#original + 1] = old
+            elseif hidden and old then
+                inactive[#inactive + 1] = old
             end
         end
-        if key == ALL then
-            table.sort(counts)
-            distribution = " [" .. table.concat(counts, "+") .. "]"
-        end
-    else
-        return notify("平铺失败", "未知的平铺模式")
     end
+    if WindowTiling.config.layout == "auto" then
+        table.sort(original, function(a, b)
+            if a.id == b.id then return false end
+            if a.id == focusedId or b.id == focusedId then return a.id == focusedId end
+            if a.frame.y ~= b.frame.y then return a.frame.y < b.frame.y end
+            if a.frame.x ~= b.frame.x then return a.frame.x < b.frame.x end
+            return a.id < b.id
+        end)
+    end
+    for i, item in ipairs(original) do windows[i] = seen[item.id] end
+    -- 快照末尾保留临时隐藏窗口的原位置。它们不占格子，重新显示后仍能撤销。
+    original.activeCount = #windows
+    for _, item in ipairs(inactive) do original[#original + 1] = item end
+    return windows, original, same and previous.activeCount == #windows
+end
 
-    -- 重复平铺仍恢复到第一次操作前的位置，新窗口单独补记。
+local function tileWindows(candidates, key, label, spacing)
+    local config = WindowTiling.config
+    spacing = spacing or config.spacing
+    local focused = hs.window.focusedWindow()
+    local focusedId = focused and focused:id()
     local previous = WindowTiling.originalLayouts[key]
-    if previous then
-        local byId = {}
-        for _, item in ipairs(previous) do byId[item.id] = item end
-        for i, item in ipairs(original) do
-            local old = byId[item.id]
-            if old and old.pid == item.pid then original[i] = old end
+    local windows, original, same = collect(candidates, previous, focusedId)
+    if #windows == 0 then return show("没有可平铺的窗口") end
+    if #windows == 1 then return show("只有一个可见窗口，无需平铺") end
+
+    local areas = WindowTiling.getTilingAreas()
+    if #areas == 0 then return show("未找到显示器") end
+    local mode = #areas == 1 and "single" or config.mode
+    local groups, problem = groupsFor(windows, areas, mode, key)
+    if not groups then return show(problem) end
+
+    local interval = config.repeatSeconds or 0
+    local canCycle = config.layout == "auto" and key ~= DEV and interval > 0
+    local alternate = canCycle and same and previous.sequence == sequence
+        and previous.focusedId == focusedId and previous.mode == mode and previous.spacing == spacing
+        and previous.time and hs.timer.secondsSinceEpoch() - previous.time <= interval
+        and not previous.alternate
+    local counts, failed, name = {}, 0, nil
+    for _, group in pairs(groups) do
+        local n = #group.windows
+        if n > 0 then
+            local rects, gap, layout = WindowTiling.layoutRects(n, group.area, spacing, alternate)
+            counts[#counts + 1] = n
+            name = layout or (gap < spacing and "自动重叠" or "平铺")
+            for i, win in ipairs(group.windows) do
+                local r = rects[i]
+                if not setWinFrame(win, hs.geometry.rect(r.x, r.y, r.w, r.h)) then
+                    failed = failed + 1
+                end
+            end
         end
     end
+    if failed == #windows then return show("窗口调整失败") end
+
     sequence = sequence + 1
-    original.sequence = sequence
+    original.sequence, original.focusedId, original.mode = sequence, focusedId, mode
+    original.time, original.spacing, original.alternate = hs.timer.secondsSinceEpoch(), spacing, alternate
     WindowTiling.originalLayouts[key] = original
-    notify(title, label .. #windows .. " 个窗口" .. distribution .. spacingText(spacing, usedSpacing))
+    table.sort(counts, function(a, b) return a > b end)
+    if #counts > 1 then name = mode == "multi" and "多屏均分" or "各屏独立" end
+    local detail
+    if failed > 0 then
+        detail = failed .. " 个窗口调整失败"
+    elseif canCycle and counts[1] > 1 then
+        detail = "再按一次切换布局"
+    end
+    show(label .. " · " .. table.concat(counts, "+") .. " 个窗口 · " .. name, detail)
 end
 
 local function focusedApp()
@@ -333,14 +356,14 @@ end
 function WindowTiling.tile(appName, spacing)
     local app
     if appName then app = hs.application.get(appName) else app = focusedApp() end
-    if not app then return notify("平铺失败", "应用未找到") end
+    if not app then return show("应用未找到") end
     appName = appName or app:name()
-    if not appName then return notify("平铺失败", "无法获取应用名称") end
-    tileWindows(app:allWindows(), appName .. "_original", "平铺完成", appName .. " ", spacing)
+    if not appName then return show("无法获取应用名称") end
+    tileWindows(app:allWindows(), appName .. "_original", appName, spacing)
 end
 
 function WindowTiling.tileAll(spacing)
-    tileWindows(hs.window.allWindows(), ALL, "全局平铺完成", "共 ", spacing)
+    tileWindows(hs.window.allWindows(), ALL, "全部", spacing)
 end
 
 function WindowTiling.tileDevTools(spacing)
@@ -353,12 +376,12 @@ function WindowTiling.tileDevTools(spacing)
             for _, win in ipairs(app:allWindows()) do windows[#windows + 1] = win end
         end
     end
-    tileWindows(windows, DEV, "开发工具平铺完成", table.concat(apps, ", ") .. " 共 ", spacing)
+    tileWindows(windows, DEV, table.concat(apps, " + "), spacing)
 end
 
 local function restore(key, label)
     local original = WindowTiling.originalLayouts[key]
-    if not original then return notify("恢复失败", "没有找到保存的布局") end
+    if not original then return show("没有可恢复的平铺布局") end
     local byId = {}
     for _, win in ipairs(hs.window.allWindows()) do
         local id = win:id()
@@ -380,7 +403,7 @@ local function restore(key, label)
     end
     WindowTiling.originalLayouts[key] = #retry > 0 and retry or nil
     local status = #retry > 0 and "部分窗口写入失败，可重试" or "已恢复"
-    notify(status, string.format("%s (%d/%d 个窗口)", label, restored, #original))
+    show(string.format("%s · %s (%d/%d 个窗口)", status, label, restored, #original))
 end
 
 function WindowTiling.restoreDevTools()
@@ -407,7 +430,7 @@ end
 -- 设置间距
 function WindowTiling.setSpacing(spacing)
     WindowTiling.config.spacing = spacing or 0
-    notify("平铺间距已设置", "当前间距: " .. WindowTiling.config.spacing .. "px")
+    show("平铺间距 " .. WindowTiling.config.spacing .. " px")
 end
 
 -- 平铺当前应用的所有窗口
@@ -439,7 +462,7 @@ Shortcuts.bind("gap", function()
         if spacing ~= nil then
             WindowTiling.setSpacing(spacing)
         else
-            notify("设置失败", "请输入有效的数字")
+            show("请输入有效的数字")
         end
     end
 end)

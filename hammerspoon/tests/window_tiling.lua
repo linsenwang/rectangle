@@ -21,6 +21,8 @@ local function window(owner, display)
     local win = {
         id = function() return id end, application = function() return owner end,
         screen = function() return display end, isStandard = function() return true end,
+        isVisible = function(self) return not self.hidden end,
+        isFullScreen = function(self) return self.fullScreen or false end,
         title = function() return "test" end, subrole = function() return "AXStandardWindow" end,
         bounds = rect(10 * id, 55, 200, 600), reads = 0, writes = 0,
         frame = function(self) self.reads = self.reads + 1 return self.bounds end,
@@ -36,8 +38,8 @@ local docked = window(code, right)
 EdgeDock = {slots = {[7] = {winId = docked:id()}}}
 local keys, focused = {}, a
 Shortcuts = {bind = function(id, fn) keys[id] = fn end}
-Alert = {show = function() end}
-function notify() end
+local message
+Alert = {show = function(text) message = text end}
 hs = {
     timer = {doEvery = function() end, secondsSinceEpoch = os.time},
     geometry = {rect = rect},
@@ -115,4 +117,73 @@ local cWrites = c.writes
 a.setFrame = setFrame
 keys.untile()
 assert(a.bounds.x == 10 and c.writes == cWrites and not next(WindowTiling.originalLayouts))
+
+-- 使用实际配置。交换系统枚举顺序也不会打乱主副窗，切换焦点或超时则重新开始。
+local now = 100
+hs.timer.secondsSinceEpoch = function() return now end
+dofile("lib/config.lua")
+WindowTiling.config = TilingConfig
+assert(TilingConfig.layout == "auto")
+EdgeDock.slots[3] = nil
+b.bounds = rect(20, 55, 200, 600)
+d.application = function() return term end
+local hidden, full = window(code, left), window(code, left)
+hidden.hidden, full.fullScreen = true, true
+focused = b
+hs.screen.mainScreen = function() return middle end
+keys.tileApp()
+assert(b.bounds.x == 1000 and b.bounds.h == 800 and a.bounds.x == 1500 and added.bounds.y == 400)
+assert(hidden.writes == 0 and full.writes == 0 and docked.writes == 0)
+assert(message:find("左侧主窗") and message:find("再按"))
+code.windows[1], code.windows[4] = code.windows[4], code.windows[1]
+now = now + 1
+keys.tileApp()
+assert(b.bounds.w == 333 and a.bounds.x == 1333 and added.bounds.x == 1667)
+assert(message:find("左右等分"))
+keys.tileApp()
+assert(b.bounds.w == 500)
+now = now + 3
+keys.tileApp()
+assert(b.bounds.w == 500)
+focused = a
+keys.tileApp()
+assert(a.bounds.x == 1000 and a.bounds.w == 500)
+keys.untile()
+assert(a.bounds.x == 10 and b.bounds.x == 20 and added.bounds.x == 60)
+
+-- 窗口集合有变化时回到默认排法，不把新窗口误判为连按。
+added.hidden = true
+keys.tileApp()
+assert(a.bounds.w == 500 and b.bounds.x == 1500)
+keys.tileApp()
+assert(a.bounds.w == 600 and b.bounds.x == 1600)
+added.hidden = false
+keys.tileApp()
+assert(a.bounds.w == 500 and b.bounds.h == 400)
+keys.untile()
+assert(a.bounds.x == 10 and b.bounds.x == 20 and added.bounds.x == 60)
+
+-- 临时隐藏后重新参与平铺，仍要恢复隐藏前的原始尺寸。
+keys.tileApp()
+added.hidden = true
+keys.tileApp()
+assert(a.bounds.w == 500 and b.bounds.h == 800)
+added.hidden = false
+keys.tileApp()
+assert(a.bounds.w == 500 and b.bounds.h == 400)
+keys.untile()
+assert(added.bounds.x == 60 and added.bounds.w == 200)
+
+-- 全局平铺与开发工具的快捷键仍互相独立。
+added.hidden = true
+keys.tileAll()
+assert(a.bounds.w == 500 and a.bounds.h == 400)
+keys.tileAll()
+assert(a.bounds.w == 450 and a.bounds.h == 800)
+keys.untile()
+keys.tileDev()
+assert(a.bounds.x == 2000 and a.bounds.h == 400)
+keys.tileDev()
+assert(a.bounds.x == 10 and not next(WindowTiling.originalLayouts))
+assert(hidden.writes == 0 and full.writes == 0 and docked.writes == 0)
 print("window_tiling OK")

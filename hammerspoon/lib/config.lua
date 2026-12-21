@@ -218,15 +218,11 @@ EdgeDockConfig = {
 
 TilingConfig = {
     spacing = 0,        -- 默认间距（可以是负数，表示重叠）
-    mode = "single",    -- 默认模式: "single" | "multi" | "perScreen"
-                        -- "single" - 只在主显示器平铺所有窗口
-                        -- "multi"  - 将窗口均匀分配到所有显示器
-                        -- "perScreen" - 每个显示器平铺自己的窗口
-    layout = "row",     -- 排布方式: "row" - 所有窗口左右排成一排（默认）
-                        --           "grid" - 按宽高比铺成网格（如 4 个窗口 2x2）
-    targetAspect = 1.6, -- layout = "grid" 时的单元格理想宽高比（宽/高）
-    minWindowWidth = 600, -- 窗口最小宽度：单元格宽度小于该值时，间距自动变成负数
-                          -- （相邻窗口重叠），尽量让每个窗口保持这个宽度；0 表示关闭
+    mode = "single",    -- single 集中在当前屏（开发工具跟随鼠标），multi 均分到各屏，perScreen 各屏独立
+    layout = "auto",    -- auto 自适应，row 保留原来的一排，grid 保留固定单元格网格
+    repeatSeconds = 2,  -- 自适应布局下连按 T / A 切换排法，0 关闭
+    targetAspect = 1.6, -- 网格单元格的理想宽高比
+    minWindowWidth = 600, -- 自适应布局选列时的参考宽度，旧版 row / grid 下允许重叠以保宽
 }
 
 -- ============================================

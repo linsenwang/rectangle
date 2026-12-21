@@ -70,13 +70,13 @@ for _, id in ipairs({"dock", "undock"}) do
 end
 
 group("平铺")
-define("tileApp", command, "t", "平铺当前应用")
-define("tileAll", command, "a", "平铺所有应用")
-define("tileDev", command, "v", "平铺 Code 和 Ghostty")
+define("tileApp", command, "t", "平铺当前应用（连按换布局）")
+define("tileAll", command, "a", "平铺所有应用（连按换布局）")
+define("tileDev", command, "v", "Code 和 Ghostty 平铺 / 恢复")
 define("untile", command, "o", "恢复平铺")
 define("stitch", command, "f", "两窗口拼接（连按对调）")
 define("gap", command, ";", "设置平铺间距")
-define("tileMode", command, "m", "切换平铺模式")
+define("tileMode", command, "m", "切换多屏分配方式")
 
 group("布局")
 define("save", command, "s", "保存布局")
