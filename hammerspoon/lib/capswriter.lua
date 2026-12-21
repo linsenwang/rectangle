@@ -475,21 +475,13 @@ local function startRecording(source)
             end
             return
         end
-        -- 远程服务不可达时先自动唤起，本次不录音（避免录了却无法识别）
-        ensureRemoteServer(function(remoteOk)
-            if mySeq ~= pressSeq then return end
-            if not remoteOk then return end
-
-            -- 开始说话时就抓图：截图本身可能要 0.1–0.9s，
-            -- 放在 START 可以让它和录音/ASR 并行，STOP 时客户端直接预取。
-            captureFocusedWindow()
-
-            -- 发送失败就不要置 isRecording，否则后续按键会被前面的 if isRecording 吞掉
-            if not sendUDP("START") then return end
-            isRecording = true
-            showAlert("🎙️ 录音开始")
-            print(string.format("[CapsWriter] 录音开始 | source=%s", source))
-        end)
+        -- 先开始本地录音；网络探测或远端唤醒不能挡住本次采集。
+        if not sendUDP("START") then return end
+        isRecording = true
+        showAlert("🎙️ 录音开始")
+        print(string.format("[CapsWriter] 录音开始 | source=%s", source))
+        captureFocusedWindow()
+        ensureRemoteServer()
     end)
 end
 
