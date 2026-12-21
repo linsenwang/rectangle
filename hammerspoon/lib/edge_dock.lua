@@ -2,7 +2,12 @@
 -- 边缘窗口坞（Edge Dock）- 常驻小条 + 拖拽停靠
 -- ============================================
 
--- 使用 config.lua 中的配置
+local Feedback = require("feedback")
+local logApp = Feedback.logger("EdgeDock", "应用监听")
+local logPower = Feedback.logger("EdgeDock", "睡眠唤醒")
+local logTimer = Feedback.logger("EdgeDock", "定时验证")
+local log = Feedback.logger("EdgeDock")
+
 EdgeDock = {
     slots = {},             -- 槽位 {win, originalFrame, appName, isShowing, hideTimer}
     bars = {},              -- 小条 UI 元素
@@ -20,11 +25,6 @@ EdgeDock = {
         ["Chrome"] = "com.google.Chrome",
     }
 }
-
--- 获取带时间戳的日志前缀
-function EdgeDock.logPrefix()
-    return os.date("%Y-%m-%d %H:%M:%S") .. " [EdgeDock]"
-end
 
 -- 统一通过 AutoPolicy 保留定时器引用。停止后即使再次启动，旧回调也不能操作新槽位。
 local async = AutoPolicy.async
@@ -174,7 +174,7 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
                             if EdgeDock.isWindowCentered(win, screen) then
                                 slot.centeredPaused = true
                                 slot.wasMouseInWindow = false  -- 重置鼠标状态
-                                print(string.format("[EdgeDock] 槽位%d: 检测到窗口被居中，暂停移出检测", i))
+                                log("槽位 %d 检测到窗口被居中，暂停移出检测", i)
                             end
                         end
                     end
@@ -197,7 +197,7 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
                             -- 如果窗口在贴边位置（非居中），才恢复检测
                             if math.abs(currentFrame.x - showX) <= 100 then
                                 slot.centeredPaused = false
-                                print(string.format("[EdgeDock] 槽位%d: 鼠标进入贴边窗口，恢复移出检测", i))
+                                log("槽位 %d 鼠标进入贴边窗口，恢复移出检测", i)
                             end
                         end
                     end
@@ -234,7 +234,6 @@ end)
 
 -- 应用关闭检测
 EdgeDock.appWatcher = hs.application.watcher.new(function(appName, eventType, appObj)
-    local prefix = EdgeDock.logPrefix()
     if eventType == hs.application.watcher.terminated then
         local relevant = false
         for _, slot in pairs(EdgeDock.slots) do
@@ -245,30 +244,30 @@ EdgeDock.appWatcher = hs.application.watcher.new(function(appName, eventType, ap
         after(5, function()
             -- 检查所有槽位
             local changed = false
-            print(prefix .. " [APP_WATCHER] 开始检查槽位 (触发应用: " .. (appName or "unknown") .. ")")
+            logApp("开始检查槽位 app=%s", appName or "unknown")
             for i = 1, EdgeDock.config.maxSlots do
                 local slot = EdgeDock.slots[i]
                 if slot then
                     if slot.appName == appName then
-                        print(prefix .. " [APP_WATCHER] 检查槽位 " .. i .. " (应用: " .. slot.appName .. ", winId=" .. tostring(slot.winId) .. ")")
+                        logApp("检查槽位 %d app=%s winId=%s", i, slot.appName, tostring(slot.winId))
                         -- 使用 validateSlot 来验证和重新连接
                         local validSlot = EdgeDock.validateSlot(i)
                         if not validSlot then
-                            print(prefix .. " [APP_WATCHER] 槽位 " .. i .. " 确认关闭，清理槽位")
+                            logApp("槽位 " .. i .. " 确认关闭，清理槽位")
                             EdgeDock.clearSlot(i)
                             changed = true
                         else
-                            print(prefix .. " [APP_WATCHER] 槽位 " .. i .. " 验证通过（可能是误报）")
+                            logApp("槽位 " .. i .. " 验证通过（可能是误报）")
                         end
                     end
                 end
             end
             if changed then
-                print(prefix .. " [APP_WATCHER] 有槽位被清理，刷新界面并保存状态")
+                logApp("有槽位被清理，刷新界面并保存状态")
                 EdgeDock.refreshBars()
                 EdgeDock.saveState()
             else
-                print(prefix .. " [APP_WATCHER] 没有槽位需要清理")
+                logApp("没有槽位需要清理")
             end
         end)
     end
@@ -315,51 +314,50 @@ end
 
 -- 系统休眠/唤醒/锁屏监听（事件驱动，避免轮询）
 EdgeDock.caffeinateWatcher = hs.caffeinate.watcher.new(function(eventType)
-    local prefix = EdgeDock.logPrefix()
     if eventType == hs.caffeinate.watcher.systemDidWake then
         EdgeDock.isSystemSleeping = false
         EdgeDock.wakeGraceUntil = hs.timer.secondsSinceEpoch() + WAKE_GRACE_SECONDS
-        print(prefix .. " [CAFFEINATE] ====== 系统唤醒 ======")
-        print(prefix .. " [CAFFEINATE] 当前槽位状态:")
+        logPower("系统唤醒")
+        logPower("当前槽位状态")
         for i = 1, EdgeDock.config.maxSlots do
             local slot = EdgeDock.slots[i]
             if slot then
                 -- 新一次唤醒重新计数：旧失败次数可能来自上次唤醒的瞬时不可访问
                 slot.failCount = 0
-                print(prefix .. " [CAFFEINATE]   槽位 " .. i .. ": app=" .. slot.appName .. ", winId=" .. tostring(slot.winId) .. ", isShowing=" .. tostring(slot.isShowing))
+                logPower("槽位 " .. i .. " app=" .. slot.appName .. " winId=" .. tostring(slot.winId) .. " isShowing=" .. tostring(slot.isShowing))
             else
-                print(prefix .. " [CAFFEINATE]   槽位 " .. i .. ": 空")
+                logPower("槽位 " .. i .. " 空")
             end
         end
         async.cancel(wakeTimer)
         wakeTimer = after(5, function()
             wakeTimer = nil
             updateValidationTimer()
-            print(prefix .. " [CAFFEINATE] 开始验证槽位...")
+            logPower("开始验证槽位…")
             -- 唤醒后强制验证所有槽位，优先尝试重新连接
             local reconnectedCount = 0
             local failedSlots = {}
             for i = 1, EdgeDock.config.maxSlots do
                 local slot = EdgeDock.slots[i]
                 if slot then
-                    print(prefix .. " [CAFFEINATE] 验证槽位 " .. i .. " (" .. slot.appName .. ")...")
+                    logPower("验证槽位 " .. i .. " " .. slot.appName .. "…")
                     local validSlot = EdgeDock.validateSlot(i)
                     if validSlot then
                         reconnectedCount = reconnectedCount + 1
-                        print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 验证成功，新winId=" .. tostring(validSlot.winId))
+                        logPower("槽位 " .. i .. " 验证成功，新 winId=" .. tostring(validSlot.winId))
                         if slot.failCount and slot.failCount > 0 then
-                            print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 验证恢复，重置失败计数")
+                            logPower("槽位 " .. i .. " 验证恢复，重置失败计数")
                             slot.failCount = 0
                         end
                         -- 确保窗口还在隐藏位置
                         if slot.isShowing then
-                            print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 之前在显示状态，重新隐藏")
+                            logPower("槽位 " .. i .. " 之前在显示状态，重新隐藏")
                             EdgeDock.hideWindow(i)
                         elseif isAutoDockSlot(slot) and EdgeDock.recoverSlotWindow then
                             local win = validSlot.win
                             local okStd, standard = pcall(function() return win:isStandard() end)
                             if okStd and standard and not isWindowHiddenInSlot(slot, win) then
-                                print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 的窗口不在隐藏位置，重新贴边")
+                                logPower("槽位 " .. i .. " 的窗口不在隐藏位置，重新贴边")
                                 EdgeDock.recoverSlotWindow(i)
                             end
                         end
@@ -371,60 +369,60 @@ EdgeDock.caffeinateWatcher = hs.caffeinate.watcher.new(function(eventType)
                             and EdgeDock.recoverSlotWindow
                             and EdgeDock.recoverSlotWindow(i)
                         if recovered then
-                            print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 验证失败，已交给恢复逻辑")
+                            logPower("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 验证失败，已交给恢复逻辑")
                         else
                             slot.failCount = (slot.failCount or 0) + 1
-                            print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 无法重新连接，失败次数=" .. slot.failCount)
+                            logPower("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 无法重新连接，失败次数=" .. slot.failCount)
                             if slot.failCount >= 2 then
-                                print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 连续2次唤醒验证失败，清理槽位")
+                                logPower("槽位 " .. i .. " 连续 2 次唤醒验证失败，清理槽位")
                                 EdgeDock.clearSlot(i)
                             end
                         end
                     end
                 else
-                    print(prefix .. " [CAFFEINATE] 槽位 " .. i .. " 为空，跳过")
+                    logPower("槽位 " .. i .. " 为空，跳过")
                 end
             end
             EdgeDock.refreshDisplay()
             EdgeDock.saveState()
-            print(prefix .. " [CAFFEINATE] ====== 唤醒恢复完成 ======")
-            print(prefix .. " [CAFFEINATE] 结果: " .. reconnectedCount .. " 个成功, 失败: " .. table.concat(failedSlots, ", "))
+            logPower("恢复完成 成功 %d 失败 %d", reconnectedCount, #failedSlots)
+            if #failedSlots > 0 then logPower("失败槽位 " .. table.concat(failedSlots, " ")) end
         end)
         updateValidationTimer()
     elseif eventType == hs.caffeinate.watcher.systemWillSleep then
         EdgeDock.isSystemSleeping = true
-        print(prefix .. " [CAFFEINATE] ====== 系统即将休眠 ======")
-        print(prefix .. " [CAFFEINATE] 当前槽位状态:")
+        logPower("系统即将休眠")
+        logPower("当前槽位状态")
         for i = 1, EdgeDock.config.maxSlots do
             local slot = EdgeDock.slots[i]
             if slot then
-                print(prefix .. " [CAFFEINATE]   槽位 " .. i .. ": app=" .. slot.appName .. ", winId=" .. tostring(slot.winId) .. ", title=[" .. tostring(slot.winTitle) .. "]")
+                logPower("槽位 " .. i .. " app=" .. slot.appName .. " winId=" .. tostring(slot.winId) .. " title=[" .. tostring(slot.winTitle) .. "]")
             else
-                print(prefix .. " [CAFFEINATE]   槽位 " .. i .. ": 空")
+                logPower("槽位 " .. i .. " 空")
             end
         end
         async.cancel(wakeTimer)
         wakeTimer = nil
         updateValidationTimer()
         EdgeDock.saveState()
-        print(prefix .. " [CAFFEINATE] ====== 休眠准备完成 ======")
+        logPower("休眠准备完成")
     elseif eventType == hs.caffeinate.watcher.screensDidWake then
         EdgeDock.isSystemSleeping = false
         updateValidationTimer()
     elseif eventType == hs.caffeinate.watcher.screensDidLock then
         EdgeDock.isScreenLocked = true
         updateValidationTimer()
-        print(prefix .. " [CAFFEINATE] 屏幕已锁定")
+        logPower("屏幕已锁定")
     elseif eventType == hs.caffeinate.watcher.screensDidUnlock then
         EdgeDock.isScreenLocked = false
         updateValidationTimer()
-        print(prefix .. " [CAFFEINATE] 屏幕已解锁")
+        logPower("屏幕已解锁")
     end
 end)
 
 -- 外观模式变化监听
 EdgeDock.appearanceWatcher = hs.distributednotifications.new(function()
-    print("[EdgeDock] 外观模式变化，刷新颜色")
+    log("外观模式变化，刷新颜色")
     -- 清除颜色缓存，让应用颜色根据新模式重新计算
     EdgeDock.appColorCache = {}
     after(0.5, function()
@@ -457,14 +455,13 @@ function EdgeDock.start()
 
     -- 首个槽位写入时启动，最后一个清空时暂停。
     EdgeDock.validationTimer = hs.timer.new(5, function()
-        local prefix = EdgeDock.logPrefix()
         local changed = false
         local now = hs.timer.secondsSinceEpoch()
         local inWakeGrace = EdgeDock.wakeGraceUntil and now < EdgeDock.wakeGraceUntil
 
         -- 锁屏或休眠期间跳过验证（由 watcher 事件维护标志位）
         if EdgeDock.isSystemSleeping or EdgeDock.isScreenLocked then
-            print(prefix .. " [VALIDATION_TIMER] 系统休眠/锁屏中，跳过验证")
+            logTimer("系统休眠/锁屏中，跳过验证")
             return
         end
 
@@ -489,7 +486,7 @@ function EdgeDock.start()
             end
         end
         if hasAnyWindow and allAbnormal then
-            print(prefix .. " [VALIDATION_TIMER] 检测到所有窗口都是非标准状态，系统可能正在恢复，跳过验证")
+            logTimer("检测到所有窗口都是非标准状态，系统可能正在恢复，跳过验证")
             return
         end
 
@@ -512,7 +509,7 @@ function EdgeDock.start()
 
                 if not app then
                     -- 应用确实已关闭，直接清理槽位
-                    print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 应用已关闭，清理槽位")
+                    logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 应用已关闭，清理槽位")
                     EdgeDock.clearSlot(i)
                     changed = true
                     goto continue_slot
@@ -528,7 +525,7 @@ function EdgeDock.start()
                     -- 检查1: winId 为 0 或 -1（无效值）
                     if not slot.winId or slot.winId == 0 or slot.winId == -1 then
                         isAbnormalState = true
-                        print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") winId=" .. tostring(slot.winId) .. " 无效，可能是休眠后的临时状态，跳过")
+                        logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " winId=" .. tostring(slot.winId) .. " 无效，可能是休眠后的临时状态，跳过")
                     else
                         -- 检查2: 窗口对象还在但不是标准窗口（休眠后常见）
                         -- 用缓存对象判断，不再做一次 hs.window.get（30-40 ms）
@@ -537,14 +534,14 @@ function EdgeDock.start()
                             local okStd, standard = pcall(function() return win:isStandard() end)
                             if not okStd or not standard then
                                 isAbnormalState = true
-                                print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 窗口暂时为非标准状态，跳过")
+                                logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 窗口暂时为非标准状态，跳过")
                             end
                         else
                             -- 检查3: 没有缓存对象但应用还在运行（可能是暂时的）
                             local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
                             if app then
                                 isAbnormalState = true
-                                print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 应用还在但窗口对象缺失，可能是临时状态，跳过")
+                                logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 应用还在但窗口对象缺失，可能是临时状态，跳过")
                             end
                         end
                     end
@@ -552,18 +549,18 @@ function EdgeDock.start()
                     if not isAbnormalState then
                         if inWakeGrace then
                             -- 唤醒后窗口还没完全恢复：只等待，不累计失败次数
-                            print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 唤醒恢复宽限期内，跳过失败计数")
+                            logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 唤醒恢复宽限期内，跳过失败计数")
                         elseif isAutoDockSlot(slot) then
                             -- 自动停靠槽位（微信）保留记录，窗口关闭时由悬停/唤醒恢复逻辑重开
-                            print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 自动停靠槽位，保留等待恢复")
+                            logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 自动停靠槽位，保留等待恢复")
                         else
                             -- 真正的验证失败，增加失败计数
                             slot.failCount = (slot.failCount or 0) + 1
-                            print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 验证失败，失败次数=" .. slot.failCount)
+                            logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 验证失败，失败次数=" .. slot.failCount)
 
                             -- 连续 3 次失败才清理（给窗口恢复留出时间）
                             if slot.failCount >= 3 then
-                                print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 连续3次验证失败，清理槽位")
+                                logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 连续 3 次验证失败，清理槽位")
                                 EdgeDock.clearSlot(i)
                                 changed = true
                             end
@@ -572,7 +569,7 @@ function EdgeDock.start()
                 else
                     -- 验证成功，重置失败计数
                     if slot.failCount and slot.failCount > 0 then
-                        print(prefix .. " [VALIDATION_TIMER] 槽位 " .. i .. " (" .. (slot.appName or "unknown") .. ") 验证恢复，重置失败计数")
+                        logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 验证恢复，重置失败计数")
                         slot.failCount = 0
                     end
                 end
@@ -581,7 +578,7 @@ function EdgeDock.start()
             end
         end
         if changed then
-            print(prefix .. " [VALIDATION_TIMER] 有槽位被清理，刷新界面并保存状态")
+            logTimer("有槽位被清理，刷新界面并保存状态")
             EdgeDock.refreshBars()
             EdgeDock.saveState()
         end

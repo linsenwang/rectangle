@@ -4,6 +4,8 @@
 
 -- 使用 config.lua 中的自动停靠配置
 
+local log = require("feedback").logger("EdgeDock", "自动停靠")
+
 -- 微信主窗口只认下面几个标题：
 -- 微信 4.x 的聊天/文章窗口标题可能是 "WeChat (Window)"，小程序窗口标题是小程序名，
 -- 自动停靠一律不碰，避免把聊天/小程序窗口贴到槽位。
@@ -74,7 +76,7 @@ local function prepareTargetSlot(targetSlot)
             return false
         end
         -- 窗口还在但并没有处于贴边位置，说明槽位记录过期，直接重新贴边
-        print("[AutoDock] 槽位 " .. targetSlot .. " 记录已过期，重新贴边")
+        log("槽位 " .. targetSlot .. " 记录已过期，重新贴边")
         EdgeDock.setSlot(targetSlot, nil)
         EdgeDock.refreshBars()
         return true
@@ -84,8 +86,8 @@ local function prepareTargetSlot(targetSlot)
         return false
     end
 
-    print("[AutoDock] 清理槽位 " .. targetSlot .. " 中的非主窗口: "
-        .. tostring(slot.appName) .. " / [" .. tostring(title) .. "]")
+    log("清理槽位 " .. targetSlot .. " 中的非主窗口 "
+        .. tostring(slot.appName) .. " title=[" .. tostring(title) .. "]")
     EdgeDock.clearSlot(targetSlot)
     EdgeDock.refreshBars()
     EdgeDock.saveState()
@@ -161,13 +163,13 @@ local function dockWeChatMainWindow(win, targetSlot, onDocked)
     local existingSlot = dockedSlotIndex(win)
     if existingSlot then
         if existingSlot ~= targetSlot then
-            print("[AutoDock] 微信主窗口已在槽位 " .. existingSlot .. "，不重复停靠")
+            log("微信主窗口已在槽位 " .. existingSlot .. "，不重复停靠")
         end
         return false
     end
 
     if not prepareTargetSlot(targetSlot) then
-        print("[AutoDock] 槽位 " .. targetSlot .. " 已被占用，跳过")
+        log("槽位 " .. targetSlot .. " 已被占用，跳过")
         return false
     end
 
@@ -184,13 +186,13 @@ local function dockWeChatMainWindow(win, targetSlot, onDocked)
             return
         end
         if not prepareTargetSlot(targetSlot) then
-            print("[AutoDock] 槽位 " .. targetSlot .. " 已被占用，跳过")
+            log("槽位 " .. targetSlot .. " 已被占用，跳过")
             if onDocked then onDocked(false) end
             return
         end
 
         ensureWindowOnScreen(win)
-        print("[AutoDock] 将 WeChat 主窗口停靠到槽位 " .. targetSlot)
+        log("将 WeChat 主窗口停靠到槽位 " .. targetSlot)
         local ok = EdgeDock.dockWindow(win, targetSlot, {autoPeek = true})
         if onDocked then onDocked(ok) end
     end
@@ -224,9 +226,9 @@ EdgeDock.stopWeChatReopenWait = stopWeChatReopenWait
 -- 通过 LaunchServices 的 reopen 事件重新打开微信主窗口
 -- （等价于点 Dock 图标；应用还在运行但窗口被关掉时，会重新创建主窗口）
 local function reopenWeChatMainWindow()
-    print("[AutoDock] 微信没有主窗口，尝试重新打开主窗口")
+    log("微信没有主窗口，尝试重新打开主窗口")
     AutoPolicy.async.run("/usr/bin/open", {"-b", WECHAT_BUNDLE_ID}, function(code)
-        if code ~= 0 then print("[AutoDock] 微信主窗口打开失败，退出码 " .. tostring(code)) end
+        if code ~= 0 then log("微信主窗口打开失败 exit=" .. tostring(code)) end
     end)
 end
 
@@ -293,12 +295,12 @@ local function startDockWhenWeChatMainAppears(targetSlot, showWhenReady, preserv
                     end
                 end)
                 if not docked then
-                    print("[AutoDock] 主窗口已在槽位或槽位被占用，跳过停靠")
+                    log("主窗口已在槽位或槽位被占用，跳过停靠")
                 end
             end)
         elseif waited >= WECHAT_REOPEN_TIMEOUT then
             stopWeChatReopenWait()
-            print("[AutoDock] 等待微信主窗口超时（" .. WECHAT_REOPEN_TIMEOUT .. " 秒）")
+            log("等待微信主窗口超时（" .. WECHAT_REOPEN_TIMEOUT .. " 秒）")
         end
     end)
 end
@@ -325,7 +327,7 @@ local function autoDockWeChat(dockExisting)
     end
 
     if not prepareTargetSlot(targetSlot) then
-        print("[AutoDock] 槽位 " .. targetSlot .. " 已被占用，跳过重新打开微信主窗口")
+        log("槽位 " .. targetSlot .. " 已被占用，跳过重新打开微信主窗口")
         return
     end
 
@@ -378,11 +380,11 @@ function EdgeDock.recoverSlotWindow(slotIndex)
         EdgeDock.hideWindow(slotIndex)
         EdgeDock.refreshBars()
         EdgeDock.saveState()
-        print("[AutoDock] 槽位 " .. slotIndex .. " 的微信主窗口已恢复，重新贴边")
+        log("槽位 " .. slotIndex .. " 的微信主窗口已恢复，重新贴边")
         return true
     end
 
-    print("[AutoDock] 槽位 " .. slotIndex .. " 暂时找不到微信主窗口，重新打开并等待恢复")
+    log("槽位 " .. slotIndex .. " 暂时找不到微信主窗口，重新打开并等待恢复")
 
     -- 保存原槽位的恢复目标：重开后的窗口位置可能已经变了，
     -- 不能把临时位置当成 originalFrame。
@@ -413,10 +415,10 @@ EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventTyp
         -- 微信：只认主窗口，启动后等窗口创建完成再贴边
         if isWeChatName(appName) then
             if not isMainWeChatApp(appObj) then
-                print("[AutoDock] 忽略非主微信实例: " .. tostring(appObj and appObj:bundleID()))
+                log("忽略非主微信实例 " .. tostring(appObj and appObj:bundleID()))
                 return
             end
-            print("[AutoDock] WeChat 启动，等待主窗口创建...")
+            log("WeChat 启动，等待主窗口创建…")
             after(1.5, function()
                 autoDockWeChat(true)
             end)
@@ -425,16 +427,16 @@ EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventTyp
 
         -- 其它应用保持原有逻辑：槽位空闲时停靠第一个标准窗口
         if EdgeDock.slots[targetSlot] then
-            print("[AutoDock] " .. appName .. " 启动，但槽位 " .. targetSlot .. " 已被占用")
+            log(appName .. " 启动，但槽位 " .. targetSlot .. " 已被占用")
             return
         end
 
-        print("[AutoDock] " .. appName .. " 启动，等待窗口创建...")
+        log(appName .. " 启动，等待窗口创建…")
 
         after(1.5, function()
             local app = hs.application.get(appName)
             if not app then
-                print("[AutoDock] 无法获取应用: " .. appName)
+                log("无法获取应用 " .. appName)
                 return
             end
 
@@ -446,16 +448,16 @@ EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventTyp
             end
 
             if #windows == 0 then
-                print("[AutoDock] " .. appName .. " 没有可停靠的窗口")
+                log(appName .. " 没有可停靠的窗口")
                 return
             end
 
             if EdgeDock.slots[targetSlot] then
-                print("[AutoDock] 槽位 " .. targetSlot .. " 已被占用，跳过")
+                log("槽位 " .. targetSlot .. " 已被占用，跳过")
                 return
             end
 
-            print("[AutoDock] 将 " .. appName .. " 停靠到槽位 " .. targetSlot)
+            log("将 " .. appName .. " 停靠到槽位 " .. targetSlot)
             EdgeDock.dockWindow(windows[1], targetSlot, {autoPeek = true})
         end)
 
@@ -499,4 +501,4 @@ EdgeDock.findWeChatMainWindow = findWeChatMainWindow
 
 -- 启动自动停靠监听器
 EdgeDock.autoDockWatcher:start()
-print("[AutoDock] 自动停靠功能已启动")
+log("已启动")

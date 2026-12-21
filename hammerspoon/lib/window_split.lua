@@ -1,5 +1,5 @@
 -- ============================================
--- 拼接全屏（Stitch Fullscreen）
+-- 双窗口左右分屏
 -- 类似 macOS 左右分屏：把「当前窗口」和「上一个焦点窗口」左右并排铺满整块屏幕，
 -- 宽度按两个窗口原本的宽度比例分配，高度占满。
 -- 完全忽略应用边距 / 显示器边距 / 窗口间距（无视所有边界设定）。
@@ -7,7 +7,10 @@
 -- 快捷键：Ctrl+Option+Cmd+F
 -- ============================================
 
-StitchFullscreen = {}
+local log = require("feedback").logger("WindowSplit")
+
+WindowSplit = {}
+_G.StitchFullscreen = WindowSplit  -- 兼容原控制台接口
 
 -- 参与拼接的窗口：标准窗口、非最小化、不在 Edge Dock 槽位、尺寸合理
 local function isUsableWindow(win)
@@ -24,7 +27,7 @@ local function isUsableWindow(win)
     if okMin and minimized then return false end
 
     -- Edge Dock 槽位里的窗口被藏在屏幕外，不参与拼接
-    if TileManager and TileManager.isWindowInEdgeDock and TileManager.isWindowInEdgeDock(win) then
+    if WindowTiling and WindowTiling.isWindowInEdgeDock and WindowTiling.isWindowInEdgeDock(win) then
         return false
     end
 
@@ -100,7 +103,7 @@ local function isSideBySideFullscreen(winA, winB, sf)
 end
 
 -- 拼接全屏
-function StitchFullscreen.stitch()
+function WindowSplit.stitch()
     local focused, other, screen = pickTwoWindows()
 
     if not focused then
@@ -181,7 +184,7 @@ end
 
 -- 快捷键：拼接全屏（Ctrl+Option+Cmd+F）
 Shortcuts.bind("stitch", function()
-    StitchFullscreen.stitch()
+    WindowSplit.stitch()
 end)
 
-print("[StitchFullscreen] 拼接全屏已加载 (Ctrl+Option+Cmd+F)")
+log("已加载 快捷键 %s", Shortcuts.get("stitch").label)

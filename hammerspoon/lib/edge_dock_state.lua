@@ -1,4 +1,8 @@
 -- Edge Dock 状态保存与异步恢复
+local Feedback = require("feedback")
+local logSave = Feedback.logger("EdgeDock", "保存状态")
+local logRestore = Feedback.logger("EdgeDock", "恢复状态")
+
 local StateFile = require("state_file")
 
 return function(EdgeDock)
@@ -6,7 +10,6 @@ return function(EdgeDock)
 
     -- 保存 Edge Dock 状态到文件
     function EdgeDock.saveState()
-        local prefix = EdgeDock.logPrefix()
         local state = {}
 
         -- 优先复用槽位的窗口对象，每次保存只查找一次失效窗口。
@@ -20,7 +23,7 @@ return function(EdgeDock)
                 end
                 if not windows[i] then
                     hasInvalidWindow = true
-                    print(prefix .. " [SAVE_STATE] 警告: 槽位 " .. i .. " (" .. slot.appName .. ") winId=" .. tostring(slot.winId) .. " 可能处于异常状态")
+                    logSave("警告 槽位 " .. i .. " " .. slot.appName .. " winId=" .. tostring(slot.winId) .. " 可能处于异常状态")
                 end
             end
         end
@@ -83,30 +86,30 @@ return function(EdgeDock)
                 if newWinId and newWinId ~= 0 then
                     winTitle = newWinTitle
                     winId = newWinId
-                    print(prefix .. " [SAVE_STATE] 槽位 " .. i .. ": 更新 winId=" .. tostring(winId) .. ", title=[" .. tostring(winTitle) .. "]")
+                    logSave("槽位 " .. i .. " 更新 winId=" .. tostring(winId) .. " title=[" .. tostring(winTitle) .. "]")
                 else
-                    print(prefix .. " [SAVE_STATE] 槽位 " .. i .. ": 检测到无效 winId=" .. tostring(newWinId) .. "，保留原值 winId=" .. tostring(slot.winId))
+                    logSave("槽位 " .. i .. " 检测到无效 winId=" .. tostring(newWinId) .. "，保留原值 winId=" .. tostring(slot.winId))
                     -- 尝试从之前保存的状态恢复（如果当前也是无效值）
                     if (not winId or winId == 0) and previousState[i] and previousState[i].winId and previousState[i].winId ~= 0 then
                         winId = previousState[i].winId
                         winTitle = previousState[i].winTitle or slot.winTitle
-                        print(prefix .. " [SAVE_STATE] 槽位 " .. i .. ": 从之前状态恢复 winId=" .. tostring(winId))
+                        logSave("槽位 " .. i .. " 从之前状态恢复 winId=" .. tostring(winId))
                     end
                 end
             else
                 -- 窗口暂时不可访问，保留之前保存的 winId 和标题
-                print(prefix .. " [SAVE_STATE] 槽位 " .. i .. ": 窗口暂时不可访问，保留原 winId=" .. tostring(winId) .. ", title=[" .. tostring(winTitle) .. "]")
+                logSave("槽位 " .. i .. " 窗口暂时不可访问，保留原 winId=" .. tostring(winId) .. " title=[" .. tostring(winTitle) .. "]")
                 -- 如果当前 winId 无效，尝试从之前保存的状态恢复
                 if (not winId or winId == 0) and previousState[i] and previousState[i].winId and previousState[i].winId ~= 0 then
                     winId = previousState[i].winId
                     winTitle = previousState[i].winTitle or slot.winTitle
-                    print(prefix .. " [SAVE_STATE] 槽位 " .. i .. ": 从之前状态恢复 winId=" .. tostring(winId))
+                    logSave("槽位 " .. i .. " 从之前状态恢复 winId=" .. tostring(winId))
                 end
             end
 
             -- 最后检查：确保不会保存 winId=0 或 nil
             if not winId or winId == 0 then
-                print(prefix .. " [SAVE_STATE] 警告: 槽位 " .. i .. " winId 仍然无效，使用占位符保存")
+                logSave("警告 槽位 " .. i .. " winId 仍然无效，使用占位符保存")
                 -- 使用一个占位符，表示需要下次重新查找
                 winId = -1  -- 使用 -1 表示需要重新连接
             end
@@ -133,24 +136,23 @@ return function(EdgeDock)
 
         local saved, err = StateFile.write(EDGEDOCK_STATE_FILE, state)
         if not saved then
-            print(prefix .. " [SAVE_STATE] 保存失败: " .. tostring(err))
+            logSave("保存失败 " .. tostring(err))
             return false
         end
-        print(prefix .. " [SAVE_STATE] 已保存 " .. #state .. " 个窗口")
+        logSave("已保存 " .. #state .. " 个窗口")
         return true
     end
 
     -- 从文件恢复 Edge Dock 状态
     function EdgeDock.restoreState()
-        local prefix = EdgeDock.logPrefix()
         local state, err = StateFile.read(EDGEDOCK_STATE_FILE)
         if not state or #state == 0 then
-            if err then print(prefix .. " [RESTORE_STATE] " .. err) end
+            if err then logRestore(err) end
             EdgeDock._startupComplete = true
             return
         end
 
-        print(prefix .. " [RESTORE_STATE] 开始恢复，文件中有 " .. #state .. " 个槽位记录")
+        logRestore("开始恢复，文件中有 " .. #state .. " 个槽位记录")
 
         -- 延迟恢复，等待应用启动
         after(1, function()
@@ -160,7 +162,7 @@ return function(EdgeDock)
             local restoredCount = 0
 
             local function finishRestore()
-                print(prefix .. " [RESTORE_STATE] 恢复完成: " .. restoredCount .. "/" .. #state .. " 个窗口已恢复")
+                logRestore("已恢复 " .. restoredCount .. "/" .. #state .. " 个窗口")
                 -- 刷新小条显示
                 EdgeDock.refreshBars()
                 if restoredCount > 0 then
@@ -184,7 +186,7 @@ return function(EdgeDock)
                 end
 
                 -- 查找应用
-                print(prefix .. " [RESTORE_STATE] 处理槽位 " .. item.slotIndex .. ": app=" .. item.appName .. ", savedWinId=" .. tostring(item.winId) .. ", savedTitle=[" .. tostring(item.winTitle) .. "]")
+                logRestore("处理槽位 " .. item.slotIndex .. " app=" .. item.appName .. " savedWinId=" .. tostring(item.winId) .. " savedTitle=[" .. tostring(item.winTitle) .. "]")
 
                 local function doRestore(app, attempt)
                     attempt = attempt or 0
@@ -206,9 +208,9 @@ return function(EdgeDock)
                         if strictWeChatMain then
                             targetWin = findWeChatMainWindow()
                             if targetWin then
-                                print(prefix .. " [RESTORE_STATE]   微信主窗口匹配成功: id=" .. tostring(targetWin:id()))
+                                logRestore("微信主窗口匹配成功 id=" .. tostring(targetWin:id()))
                             else
-                                print(prefix .. " [RESTORE_STATE]   微信主窗口不存在，跳过该槽位")
+                                logRestore("微信主窗口不存在，跳过该槽位")
                             end
                         else
                             -- 查找匹配的窗口
@@ -228,17 +230,17 @@ return function(EdgeDock)
 
                             -- 匹配策略1: 优先通过 winId 匹配（如果窗口仍然存在）
                             if item.winId then
-                                print(prefix .. " [RESTORE_STATE]   尝试winId匹配: " .. tostring(item.winId))
+                                logRestore("尝试 winId 匹配 " .. tostring(item.winId))
                                 for _, cand in ipairs(candidates) do
-                                    print(prefix .. " [RESTORE_STATE]     检查候选: id=" .. tostring(cand.id) .. ", title=[" .. cand.title .. "]")
+                                    logRestore("检查候选 id=" .. tostring(cand.id) .. " title=[" .. cand.title .. "]")
                                     if cand.id == item.winId then
                                         targetWin = cand.win
-                                        print(prefix .. " [RESTORE_STATE]   winId匹配成功: " .. item.appName .. ", id=" .. tostring(item.winId))
+                                        logRestore("winId 匹配成功 " .. item.appName .. " id=" .. tostring(item.winId))
                                         break
                                     end
                                 end
                                 if not targetWin then
-                                    print(prefix .. " [RESTORE_STATE]   winId匹配失败: 没有候选窗口匹配 " .. tostring(item.winId))
+                                    logRestore("winId 匹配失败 没有候选窗口匹配 " .. tostring(item.winId))
                                 end
                             end
 
@@ -254,11 +256,11 @@ return function(EdgeDock)
 
                                 if #titleMatches == 1 then
                                     targetWin = titleMatches[1].win
-                                    print("[EdgeDock] 恢复时标题唯一匹配: " .. item.appName .. ", title=" .. item.winTitle)
+                                    logRestore("恢复时标题唯一匹配 " .. item.appName .. " title=" .. item.winTitle)
                                 elseif #titleMatches > 1 then
                                     -- 多个窗口有相同标题，无法确定哪个是原来的
                                     -- 从文件恢复时也保持严格，避免连错窗口
-                                    print("[EdgeDock] 恢复失败: 有 " .. #titleMatches .. " 个窗口标题相同，无法确定原窗口: " .. item.winTitle)
+                                    logRestore("恢复失败 有 " .. #titleMatches .. " 个窗口标题相同，无法确定原窗口 " .. item.winTitle)
                                     -- 不设置 targetWin，跳过此槽位
                                 end
                             end
@@ -267,16 +269,16 @@ return function(EdgeDock)
                             if not targetWin and (not item.winTitle or item.winTitle == "") then
                                 if #candidates == 1 then
                                     targetWin = candidates[1].win
-                                    print("[EdgeDock] 恢复时单窗口无标题匹配: " .. item.appName)
+                                    logRestore("恢复时单窗口无标题匹配 " .. item.appName)
                                 else
-                                    print("[EdgeDock] 恢复失败: 应用有 " .. #candidates .. " 个窗口且原窗口无标题，无法确定: " .. item.appName)
+                                    logRestore("恢复失败 应用有 " .. #candidates .. " 个窗口且原窗口无标题，无法确定 " .. item.appName)
                                     -- 不设置 targetWin，跳过此槽位
                                 end
                             end
                         end
 
                         if targetWin then
-                            print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复成功: " .. item.appName .. ", newWinId=" .. tostring(targetWin:id()))
+                            logRestore("槽位 " .. item.slotIndex .. " 恢复成功 " .. item.appName .. " newWinId=" .. tostring(targetWin:id()))
 
                             -- 使用槽位记录的屏幕，避免启动时小条/窗口被放到错误显示器
                             local screen, targetScreen = EdgeDock.getSlotScreenFrame(item)
@@ -308,7 +310,7 @@ return function(EdgeDock)
                                     end
                                     if WindowProfile.isTrustedMode(trusted) then
                                         mode = trusted
-                                        print(prefix .. " [RESTORE_STATE]   布局属性由临时小尺寸修正为「"
+                                        logRestore("布局属性由临时小尺寸修正为「"
                                             .. WindowProfile.describe(mode) .. "」")
                                     end
                                 end
@@ -367,18 +369,18 @@ return function(EdgeDock)
 
                             restoredCount = restoredCount + 1
                         else
-                            print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复失败: 未找到匹配窗口 (" .. item.appName .. ")")
+                            logRestore("槽位 " .. item.slotIndex .. " 恢复失败 未找到匹配窗口 " .. item.appName)
                         end
                     elseif app then
                         -- app 对象存在但不是有效的应用对象（例如可能是错误保存的 timer 对象）
-                        print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复失败: 应用对象无效 (" .. item.appName .. ")，清理槽位")
+                        logRestore("槽位 " .. item.slotIndex .. " 恢复失败 应用对象无效 " .. item.appName .. "，清理槽位")
                     else
-                        print(prefix .. " [RESTORE_STATE]   槽位 " .. item.slotIndex .. " 恢复失败: 应用未运行 (" .. item.appName .. ")")
+                        logRestore("槽位 " .. item.slotIndex .. " 恢复失败 应用未运行 " .. item.appName)
                     end
 
                     -- 微信主窗口可能刚启动/刚唤醒，窗口的 AX 标准状态尚未就绪，重试几次
                     if not targetWin and strictWeChatMain and attempt < 3 then
-                        print(prefix .. " [RESTORE_STATE]   微信主窗口暂不可用，1 秒后重试 (" .. (attempt + 1) .. "/3)")
+                        logRestore("微信主窗口暂不可用，1 秒后重试 " .. (attempt + 1) .. "/3")
                         after(1, function()
                             doRestore(EdgeDock.resolveApp(item.appName, item.winId, item.winTitle), attempt + 1)
                         end)
@@ -392,15 +394,15 @@ return function(EdgeDock)
                 local app = EdgeDock.resolveApp(item.appName, item.winId, item.winTitle)
                 if not app then
                     -- 尝试启动应用
-                    print(prefix .. " [RESTORE_STATE]   尝试启动应用: " .. item.appName)
+                    logRestore("尝试启动应用 " .. item.appName)
                     hs.application.launchOrFocus(item.appName)
                     -- 异步等待应用启动，不再 usleep 阻塞主线程
                     after(0.5, function()
                         app = EdgeDock.resolveApp(item.appName, item.winId, item.winTitle)
                         if app then
-                            print(prefix .. " [RESTORE_STATE]   应用启动成功: " .. item.appName)
+                            logRestore("应用启动成功 " .. item.appName)
                         else
-                            print(prefix .. " [RESTORE_STATE]   应用启动失败: " .. item.appName)
+                            logRestore("应用启动失败 " .. item.appName)
                         end
                         doRestore(app)
                     end)

@@ -10,6 +10,9 @@
 --       2. 终端执行 hs -c "KeyboardLock.unlock('cli')"
 -- ============================================
 
+local Feedback = require("feedback")
+local log = Feedback.logger("KeyboardLock")
+
 local M = {}
 
 -- 用户配置来自全局配置 lib/config.lua 的 KeyboardLockConfig（没配就用默认值）
@@ -33,7 +36,6 @@ local AUTO_REPEAT    = hs.eventtap.event.properties.keyboardEventAutorepeat
 
 -- 参与「恰好按下」判断的修饰键：mods 里没写的修饰键被按下时不算触发
 local MOD_FLAGS   = {"ctrl", "cmd", "alt", "shift"}
-local MOD_SYMBOLS = {ctrl = "⌃", cmd = "⌘", alt = "⌥", shift = "⇧"}
 
 local toggleKeyCode = hs.keycodes.map[M.config.key]
 local shortcut = Shortcuts.get("lock")
@@ -53,16 +55,6 @@ local autoUnlockTimer = nil
 -- ============================================
 -- 工具函数
 -- ============================================
-
--- 组合键显示文本，如 ⌃L
-local function comboText()
-    local parts = {}
-    for _, m in ipairs(M.config.mods) do
-        table.insert(parts, MOD_SYMBOLS[m] or m)
-    end
-    table.insert(parts, string.upper(M.config.key))
-    return table.concat(parts)
-end
 
 -- 秒数转中文描述（用于提示条）
 local function durationText(seconds)
@@ -152,15 +144,14 @@ function M.lock(source)
     resetKeyFlash()
     startAutoUnlock()
 
-    -- local hint = "🔒 键盘已锁定 · " .. comboText() .. " 解锁"
-    local hint = "🔒 键盘已锁定"
+    local hint = "键盘已锁定"
     local seconds = M.config.autoUnlockAfter
     if seconds and seconds > 0 then
-        hint = hint .. "（" .. durationText(seconds) .. "后自动解锁）"
+        hint = hint .. " " .. durationText(seconds) .. "后自动解锁"
     end
-    flash(hint)
+    flash(Feedback.text("🔒", hint))
 
-    print("[KeyboardLock] 已锁定 | source=" .. tostring(source))
+    log("已锁定 source=" .. tostring(source))
 end
 
 function M.unlock(source)
@@ -171,10 +162,10 @@ function M.unlock(source)
     resetKeyFlash()
     -- 重载/退出时不弹提示（马上就没了，弹出来只会晃一下）
     if source ~= "shutdown" then
-        flash(source == "timeout" and "🔓 已自动解锁（超时保护）" or "🔓 解锁")
+        flash(Feedback.text("🔓", source == "timeout" and "键盘已自动解锁" or "键盘已解锁"))
     end
 
-    print("[KeyboardLock] 已解锁 | source=" .. tostring(source))
+    log("已解锁 source=" .. tostring(source))
 end
 
 function M.toggle(source)
@@ -228,7 +219,7 @@ M.tap = hs.eventtap.new(eventTypes, function(event)
     local ok, swallow = pcall(handleEvent, event)
     if not ok then
         -- 出错就放行，绝不把键盘卡死；同时避免事件监听到超时被系统禁用
-        print("[KeyboardLock] 事件处理异常，已放行: " .. tostring(swallow))
+        log("事件处理异常，已放行 " .. tostring(swallow))
         return false
     end
     return swallow
@@ -236,8 +227,8 @@ end)
 
 function M.start()
     if not enabled then
-        print(string.format("[KeyboardLock] 快捷键不可用（%q），键盘锁未启用",
-            tostring(M.config.key)))
+        log("快捷键不可用（%q），键盘锁未启用",
+            tostring(M.config.key))
         return false
     end
 
@@ -247,14 +238,14 @@ function M.start()
 
     local ok, started = pcall(function() return M.tap:start() end)
     if ok and started then
-        print(string.format("[KeyboardLock] 监听已启动 | %s 启停 | 媒体键=%s | 自动解锁=%s",
-            comboText(),
+        log("监听已启动 快捷键 %s 媒体键=%s 自动解锁=%s",
+            shortcut.label,
             tostring(M.config.blockMediaKeys),
-            M.config.autoUnlockAfter > 0 and durationText(M.config.autoUnlockAfter) or "关闭"))
+            M.config.autoUnlockAfter > 0 and durationText(M.config.autoUnlockAfter) or "关闭")
         return true
     end
 
-    print("[KeyboardLock] 监听启动失败: " .. tostring(started))
+    log("监听启动失败 " .. tostring(started))
     return false
 end
 

@@ -6,6 +6,8 @@
 -- 二进制缺失或源码更新时会在加载阶段自动用 clang 编译一次。
 -- ============================================
 
+local log = require("feedback").logger("NightShift")
+
 NightShift = NightShift or {}
 
 local config = {
@@ -14,10 +16,6 @@ local config = {
     -- 兜底轮询：Night Shift 自己的定时计划可能在两次屏幕事件之间改动状态
     poll = 60,
 }
-
-local function log(msg)
-    print("[NightShift] " .. msg)
-end
 
 local function trim(value)
     return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -60,7 +58,7 @@ local function ensureTool()
         "/usr/bin/clang -O2 -fobjc-arc -framework Foundation -o '%s' '%s' 2>&1",
         config.tool, config.source))
     if not ok then
-        log("编译失败：" .. trim(out))
+        log("编译失败 " .. trim(out))
         return false
     end
 
@@ -105,16 +103,16 @@ local function apply(_, reason)
 
     local actual, err = readStatus()
     if actual == nil then
-        log("读取 Night Shift 状态失败：" .. (err ~= "" and err or "unknown"))
+        log("读取 Night Shift 状态失败 " .. (err ~= "" and err or "unknown"))
         return
     end
     if actual == want then return end
 
     local ok, writeErr = writeStatus(want)
     if ok then
-        log(string.format("%s：%s，Night Shift 已%s", reason, describe(snapshot), want and "打开" or "关闭"))
+        log("%s %s，Night Shift 已%s", reason, describe(snapshot), want and "打开" or "关闭")
     else
-        log("设置 Night Shift 失败：" .. (writeErr ~= "" and writeErr or "unknown"))
+        log("设置 Night Shift 失败 " .. (writeErr ~= "" and writeErr or "unknown"))
     end
 end
 

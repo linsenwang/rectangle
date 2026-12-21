@@ -121,7 +121,7 @@ gnome-extensions enable rectangle-window-manager@yangqian
 - 全高（高度占满可用高度）的窗口记为「全高」；宽度是分栏宽度时记为「全高（宽 1/3）」这种形式
 - 最小化窗口不参与
 
-实现见 `lib/window_profile.lua`（属性记录与屏幕变化重排）和 `lib/rectangle.lua`（布局计算 `detectLayoutMode` / `applyLayoutMode`）。
+实现见 `lib/window_profile.lua`（属性记录与屏幕变化重排）和 `lib/window_actions.lua`（布局计算 `detectLayoutMode` / `applyLayoutMode`）。
 
 ### Edge Dock（边缘窗口坞）
 
@@ -266,7 +266,23 @@ TilingConfig = {
 
 本机脚本路径以当前用户的主目录为起点，布局和停靠状态保存在 Hammerspoon 的配置目录。CapsWriter 的远程主机和工作目录在 `CapsWriterConfig` 中单独指定。
 
-窗口的边距计算、调整和还原由 `lib/window_utils.lua` 处理，前台窗口和微信主窗口的选择由 `lib/window_focus.lua` 处理。编辑后可在 Hammerspoon 控制台运行 `ReloadChecked()` 预检并重载。
+### 按功能查找模块
+
+下表中的文件都在 `hammerspoon/lib/` 下。编辑后可在 Hammerspoon 控制台运行 `ReloadChecked()` 预检并重载。
+
+| 功能 | 文件 |
+| --- | --- |
+| 快捷键定义与帮助面板 | `shortcuts.lua` 定义按键，`shortcut_help.lua` 绘制面板 |
+| 屏幕提示与日志 | `feedback.lua` 格式化内容，`alert.lua` 控制弹窗样式和位置 |
+| 窗口位置与大小 | `window_geometry.lua` 计算边距、设置和还原位置，`window_actions.lua` 处理分屏、移动和交换 |
+| 窗口选择与自动关闭 | `window_focus.lua` 选择前台窗口，`window_auto_close.lua` 关闭闲置窗口 |
+| 多窗口排列 | `window_tiling.lua` 平铺多个窗口，`window_split.lua` 将两个窗口左右并排 |
+| 布局保存与恢复 | `workspace_layout.lua` 按工作区名称保存，`display_layout.lua` 按显示器组合保存，两者共用 `layout_snapshot.lua` |
+| 贴边与停靠 | `mouse_snap.lua` 处理拖动吸附，`edge_dock.lua` 管理槽位，`edge_dock_automation.lua` 处理自动停靠 |
+| 截图与粘贴 | `screenshot_ocr.lua` 识别截图，`ordered_image_paste.lua` 按顺序粘贴图片 |
+| 设备自动化 | `bluetooth_auto_on.lua` 按网络开启蓝牙，`iloud_reconnect.lua` 重连音箱，`gamepad_launcher.lua` 启动手柄服务 |
+
+原有的 `OcrShotRun()`、`OrderedPasteRun()`、`OrderedPasteCancel()` 和手柄录音接口仍可使用。配置加载后，旧模块名和新模块名共用同一份 `require` 缓存。
 
 ## 边距配置
 
@@ -400,4 +416,4 @@ A: 确保 Hammerspoon 有屏幕录制权限（系统设置 → 隐私与安全 �
 make -C hammerspoon check
 ```
 
-在 `hammerspoon/` 目录下可用 `make syntax` 单独检查语法，或用 `lua tests/tiling.lua` 运行一组测试。
+在 `hammerspoon/` 目录下可用 `make syntax` 单独检查语法，或用 `lua tests/window_tiling.lua` 运行一组测试。

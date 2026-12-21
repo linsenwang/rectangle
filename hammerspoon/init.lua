@@ -17,20 +17,25 @@ hs.console.maxOutputHistory(10000)
 -- ============================================
 local Preflight = require("preflight")
 local problems = Preflight.check()
+local Feedback = require("feedback")
+local log = Feedback.logger("Config")
+local logScreen = Feedback.logger("ScreenInfo")
 
 -- 逐个 require：单个模块出错只影响它自己，不会中断后面的模块
 local loadFailures = {}
 
-local function loadModule(name)
+-- 旧模块名复用同一份加载结果，控制台里的旧 require 不会重复注册快捷键或监听器。
+local function loadModule(name, previousName)
     local ok, err = pcall(require, name)
     if ok then
+        if previousName then package.loaded[previousName] = package.loaded[name] end
         return
     end
     local message = tostring(err)
         :gsub("^error loading module '.-' from file '.-':\n?", "")
         :gsub("^\t", "")
     loadFailures[#loadFailures + 1] = name .. ": " .. message
-    print("[Config] 模块加载失败 | " .. name .. " | " .. message)
+    log("模块加载失败 %s %s", name, message)
 end
 
 function notify(title, message)
@@ -38,34 +43,34 @@ function notify(title, message)
 end
 
 -- 按依赖顺序加载模块
-loadModule("config")          -- 用户配置
-loadModule("window_utils")    -- 边距计算、窗口调整和还原
-loadModule("window_focus")    -- 前台窗口选择和微信主窗口识别
-loadModule("shortcuts")       -- 统一声明快捷键，检查冲突并生成帮助
-loadModule("alert")           -- 统一弹窗（需早于其它模块加载）
-loadModule("auto_policy")     -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
-loadModule("screen_frame")    -- 修正菜单栏状态切换后 hs.screen:frame() 的滞后
-loadModule("rectangle")       -- 窗口管理核心（半屏/全屏/居中/四角等）
-loadModule("mouse_snap")      -- 鼠标贴边吸附（拖动窗口到边缘）
-loadModule("layout")          -- 布局保存/恢复
-loadModule("edge_dock")       -- Edge Dock（必须在 tiling 之前加载）
-loadModule("tiling")          -- 窗口平铺（依赖 EdgeDock）
-loadModule("stitch_fullscreen") -- 拼接全屏：按比例铺满屏幕（依赖 TileManager）
-loadModule("auto_dock")       -- 自动停靠（依赖 EdgeDock）
-loadModule("auto_close")      -- 应用窗口闲置自动关闭（不退出应用）
-loadModule("display_layout")  -- 显示器布局记忆
-loadModule("menu_bar_auto_hide")  -- 菜单栏自动隐藏：外接屏 In Full Screen Only / 内置屏 Always
-loadModule("night_shift")     -- Night Shift：外接屏 + 合盖时打开，用内置屏时关闭
-loadModule("window_profile")  -- 窗口布局属性：屏幕变化后按属性重排
-loadModule("capswriter")      -- CapsWriter 鼠标侧键触发录音（UDP 控制）
-loadModule("notification_watch")  -- 通知监听：签到通知自动执行脚本 / 信息验证码自动复制并粘贴
-loadModule("wifi_bluetooth")  -- 连接 ResNet Wi-Fi 或指定有线网络时自动打开蓝牙
-loadModule("iloud_fix")       -- iLoud 首次连接音量过小时自动断开重连
-loadModule("gamepad_hook")    -- 蓝牙连上手柄时自动 pm2 启动 xbox
-loadModule("keybindings")     -- 快捷键帮助面板 (Ctrl+Option+/)
-loadModule("ocr_shot")        -- 截图 OCR 成 Markdown(LaTeX) (⇧⌘3)
-loadModule("ordered_paste")   -- 剪贴板多图按顺序逐张粘贴 (⌃⌥⌘P)
-loadModule("keyboard_lock")   -- 键盘锁：Ctrl+L 启停锁定
+loadModule("config")                                -- 用户配置
+loadModule("window_geometry", "window_utils")       -- 边距计算、窗口调整和还原
+loadModule("window_focus")                          -- 前台窗口选择和微信主窗口识别
+loadModule("shortcuts")                             -- 快捷键定义、冲突检测和帮助内容
+loadModule("alert")                                 -- 统一弹窗（需早于其它模块加载）
+loadModule("auto_policy")                           -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
+loadModule("screen_frame")                          -- 修正菜单栏状态切换后 hs.screen:frame() 的滞后
+loadModule("window_actions", "rectangle")           -- 窗口移动、缩放、分屏、交换和布局计算
+loadModule("mouse_snap")                            -- 鼠标贴边吸附（拖动窗口到边缘）
+loadModule("workspace_layout", "layout")            -- 按名称保存和恢复工作区
+loadModule("edge_dock")                             -- Edge Dock（必须在 window_tiling 之前加载）
+loadModule("window_tiling", "tiling")               -- 窗口平铺（依赖 EdgeDock）
+loadModule("window_split", "stitch_fullscreen")     -- 两个窗口按原宽度比例左右分屏（依赖 WindowTiling）
+loadModule("edge_dock_automation", "auto_dock")     -- 应用启动后自动停靠（依赖 EdgeDock）
+loadModule("window_auto_close", "auto_close")       -- 应用窗口闲置自动关闭（不退出应用）
+loadModule("display_layout")                        -- 按显示器组合保存和恢复布局
+loadModule("menu_bar_auto_hide")                    -- 菜单栏自动隐藏：外接屏 In Full Screen Only / 内置屏 Always
+loadModule("night_shift")                           -- Night Shift：外接屏 + 合盖时打开，用内置屏时关闭
+loadModule("window_profile")                        -- 窗口布局属性：屏幕变化后按属性重排
+loadModule("capswriter")                            -- CapsWriter 录音控制（键盘、鼠标侧键和手柄）
+loadModule("notification_watch")                    -- 通知监听：签到通知自动执行脚本 / 信息验证码自动复制并粘贴
+loadModule("bluetooth_auto_on", "wifi_bluetooth")   -- 连上指定 Wi-Fi 或有线网络时打开蓝牙
+loadModule("iloud_reconnect", "iloud_fix")          -- iLoud 首次连接音量过小时自动断开重连
+loadModule("gamepad_launcher", "gamepad_hook")      -- 连接手柄时通过 pm2 启动 xbox
+loadModule("shortcut_help", "keybindings")          -- 按住快捷键显示帮助面板
+loadModule("screenshot_ocr", "ocr_shot")            -- 截图 OCR 成 Markdown(LaTeX) (⇧⌘3)
+loadModule("ordered_image_paste", "ordered_paste")  -- 剪贴板多图按顺序逐张粘贴 (⌃⌥⌘P)
+loadModule("keyboard_lock")                         -- 键盘锁：Ctrl+L 启停锁定
 
 -- ============================================
 -- 屏幕信息查看（用于配置显示器边距）
@@ -73,35 +78,26 @@ loadModule("keyboard_lock")   -- 键盘锁：Ctrl+L 启停锁定
 
 -- 显示当前所有屏幕的信息（Ctrl+Opt+Cmd+I）
 local function showScreenInfo()
-    local screens = hs.screen.allScreens()
     local info = {}
-    
-    for i, screen in ipairs(screens) do
+    for i, screen in ipairs(hs.screen.allScreens()) do
         local frame = screen:frame()
-        local name = screen:name() or "Unknown"
-        local id = screen:id()
-        local idKey = "screen_" .. id
-        
-        table.insert(info, string.format("屏幕 %d: %s\nID: %d (%s)\n分辨率: %.0f x %.0f", 
-            i, name, id, idKey, frame.w, frame.h))
+        info[#info + 1] = string.format("屏幕 %d %s  %.0f × %.0f  ID %d  screen_%d",
+            i, screen:name() or "未知", frame.w, frame.h, screen:id(), screen:id())
     end
-    
+
     local win = hs.window.focusedWindow()
     if win then
-        local screen = win:screen()
-        local app = win:application()
-        local appName = app and app:name() or "Unknown"
+        local screen, app = win:screen(), win:application()
         local m = getAppMargin(win)
-        
-        table.insert(info, "\n--- 当前窗口 ---")
-        table.insert(info, string.format("应用: %s", appName))
-        table.insert(info, string.format("屏幕: %s (ID: %d)", screen:name() or "Unknown", screen:id()))
-        table.insert(info, string.format("当前边距: left=%d, right=%d, top=%d, bottom=%d, inner=%d", m.left, m.right, m.top or 0, m.bottom or 0, m.inner))
+        info[#info + 1] = string.format("当前窗口 %s  %s  ID %d",
+            app and app:name() or "未知", screen:name() or "未知", screen:id())
+        info[#info + 1] = string.format("边距 左 %d  右 %d  上 %d  下 %d  内 %d",
+            m.left, m.right, m.top or 0, m.bottom or 0, m.inner)
     end
-    
-    local msg = table.concat(info, "\n\n")
-    Alert.show(msg, { timeout = 4 })
-    print("[ScreenInfo]\n" .. msg)
+
+    local msg = table.concat(info, "\n")
+    Alert.show(msg, { timeout = 4, align = "left" })
+    logScreen(msg)
 end
 if Shortcuts then Shortcuts.bind("info", showScreenInfo) end
 
@@ -132,5 +128,5 @@ end
 
 if #problems == 0 then
     notify("Rectangle 风格管理器已加载", "按住 ⌃⌥ / 查看快捷键")
-    print("[RectangleHammerspoon] 配置已加载")
+    log("配置已加载")
 end

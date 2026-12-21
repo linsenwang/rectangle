@@ -2,16 +2,19 @@
 -- 高级功能：窗口平铺
 -- ============================================
 
-TileManager = {
+local Feedback = require("feedback")
+
+WindowTiling = {
     originalLayouts = {},
     config = TilingConfig,
     devToolApps = {"Code", "Ghostty"},
 }
+_G.TileManager = WindowTiling  -- 兼容原控制台接口
 
 local ALL, DEV = "_all_windows_", "_dev_tools_original_"
 local sequence = 0
 
-function TileManager.isWindowInEdgeDock(win)
+function WindowTiling.isWindowInEdgeDock(win)
     return dockSlotOf(win) ~= nil
 end
 
@@ -42,18 +45,18 @@ local function eligibleFrame(win)
 end
 
 -- 循环切换平铺模式
-function TileManager.cycleMode()
+function WindowTiling.cycleMode()
     local modes = {"single", "multi", "perScreen"}
     local modeNames = {
-        single = "单显示器",
-        multi = "多显示器均分",
+        single = "单屏平铺",
+        multi = "多屏均分",
         perScreen = "各屏独立平铺"
     }
 
     -- 找到当前模式的索引
     local currentIdx = 1
     for i, mode in ipairs(modes) do
-        if mode == TileManager.config.mode then
+        if mode == WindowTiling.config.mode then
             currentIdx = i
             break
         end
@@ -61,15 +64,14 @@ function TileManager.cycleMode()
 
     -- 切换到下一个模式
     local nextIdx = currentIdx % #modes + 1
-    TileManager.config.mode = modes[nextIdx]
+    WindowTiling.config.mode = modes[nextIdx]
 
-    -- 屏幕中央大提示
-    Alert.show("平铺: " .. modeNames[TileManager.config.mode], { timeout = 1.5 })
+    Feedback.show("✅", modeNames[WindowTiling.config.mode], { timeout = 1.5 })
 end
 
 -- 获取平铺用的屏幕区域
 -- 返回：区域列表（每个区域包含 x, y, w, h, screen 对象）
-function TileManager.getTilingAreas()
+function WindowTiling.getTilingAreas()
     local allScreens = hs.screen.allScreens()
     local areas = {}
 
@@ -90,7 +92,7 @@ end
 
 -- 按屏幕分组窗口
 -- 返回：{ screenId = { windows = {...}, area = {...} }, ... }
-function TileManager.groupWindowsByScreen(windows, areas)
+function WindowTiling.groupWindowsByScreen(windows, areas)
     local groups = {}
 
     -- 初始化每个屏幕的组
@@ -124,11 +126,11 @@ end
 -- 计算行列数：
 --   layout = "row"（默认）：所有窗口左右排成一排
 --   layout = "grid"：按单元格宽高比（TilingConfig.targetAspect）铺成网格
-function TileManager.calcGrid(count, area)
+function WindowTiling.calcGrid(count, area)
     if count <= 0 then return 0, 0 end
     if count == 1 then return 1, 1 end
 
-    if (TileManager.config.layout or "row") ~= "grid" then
+    if (WindowTiling.config.layout or "row") ~= "grid" then
         return count, 1
     end
 
@@ -140,7 +142,7 @@ function TileManager.calcGrid(count, area)
         areaW, areaH = f.w, f.h
     end
 
-    local target = TileManager.config.targetAspect or 1.6
+    local target = WindowTiling.config.targetAspect or 1.6
     local bestCols, bestScore
 
     for cols = 1, count do
@@ -159,15 +161,15 @@ end
 -- 单元格宽度小于 TilingConfig.minWindowWidth 时，间距自动变负（相邻窗口重叠），
 -- 让窗口尽量保持 minWindowWidth 的宽度；最后一行不满时整行居中。
 -- @return rects（与窗口一一对应）, 本区域实际用到的最小间距（负数表示重叠）
-function TileManager.layoutRects(count, area, spacing)
+function WindowTiling.layoutRects(count, area, spacing)
     spacing = spacing or 0
     local rects = {}
     if count <= 0 then return rects, spacing end
 
-    local cols, rows = TileManager.calcGrid(count, area)
+    local cols, rows = WindowTiling.calcGrid(count, area)
     local cellW = area.w / cols
     local cellH = area.h / rows
-    local minWidth = TileManager.config.minWindowWidth or 0
+    local minWidth = WindowTiling.config.minWindowWidth or 0
     local usedSpacing = spacing
 
     for i = 1, count do
@@ -224,8 +226,8 @@ end
 -- @param area 区域 {x, y, w, h}
 -- @param spacing 间距
 -- @return 本区域实际用到的最小间距（负数表示自动重叠）
-function TileManager._tileInArea(windows, area, spacing)
-    local rects, usedSpacing = TileManager.layoutRects(#windows, area, spacing)
+function WindowTiling._tileInArea(windows, area, spacing)
+    local rects, usedSpacing = WindowTiling.layoutRects(#windows, area, spacing)
 
     for i, win in ipairs(windows) do
         local r = rects[i]
@@ -242,7 +244,7 @@ end
 -- @param areas 区域列表
 -- @param spacing 间距
 -- @return 实际用到的最小间距（负数表示自动重叠）
-function TileManager._tileMulti(windows, areas, spacing)
+function WindowTiling._tileMulti(windows, areas, spacing)
     if #areas == 0 then return spacing end
     -- 余数分给前几块屏幕，例如 4 个窗口和 3 块屏幕分成 2 + 1 + 1。
     local base, extra = #windows // #areas, #windows % #areas
@@ -253,14 +255,14 @@ function TileManager._tileMulti(windows, areas, spacing)
         local group = {}
         for i = first, first + size - 1 do group[#group + 1] = windows[i] end
         first = first + size
-        usedSpacing = math.min(usedSpacing, TileManager._tileInArea(group, area, spacing))
+        usedSpacing = math.min(usedSpacing, WindowTiling._tileInArea(group, area, spacing))
     end
     return usedSpacing
 end
 
 -- 三种入口共用过滤、快照和分屏逻辑。筛选时读取的 frame 直接用于还原。
 local function tileWindows(candidates, key, title, label, spacing)
-    spacing = spacing or TileManager.config.spacing
+    spacing = spacing or WindowTiling.config.spacing
     local windows, original = {}, {}
     for _, win in ipairs(candidates) do
         local frame = eligibleFrame(win)
@@ -274,9 +276,9 @@ local function tileWindows(candidates, key, title, label, spacing)
     if #windows == 0 then return notify("平铺失败", "没有找到可平铺的窗口") end
     if #windows == 1 then return notify("平铺提示", "只有1个窗口，无需平铺") end
 
-    local areas = TileManager.getTilingAreas()
+    local areas = WindowTiling.getTilingAreas()
     if #areas == 0 then return notify("平铺失败", "未找到显示器") end
-    local mode = #areas == 1 and "single" or TileManager.config.mode
+    local mode = #areas == 1 and "single" or WindowTiling.config.mode
     local usedSpacing, distribution = spacing, ""
     if mode == "single" then
         local area = areas[1]
@@ -285,17 +287,17 @@ local function tileWindows(candidates, key, title, label, spacing)
             if not screen then return notify("平铺失败", "无法获取鼠标所在显示器") end
             area = screen:frame()
         end
-        usedSpacing = TileManager._tileInArea(windows, area, spacing)
+        usedSpacing = WindowTiling._tileInArea(windows, area, spacing)
     elseif mode == "multi" then
         title = title .. " [多显示器均分]"
-        usedSpacing = TileManager._tileMulti(windows, areas, spacing)
+        usedSpacing = WindowTiling._tileMulti(windows, areas, spacing)
     elseif mode == "perScreen" then
         title = title .. " [各屏独立]"
         local counts = {}
-        for _, group in pairs(TileManager.groupWindowsByScreen(windows, areas)) do
+        for _, group in pairs(WindowTiling.groupWindowsByScreen(windows, areas)) do
             if #group.windows > 0 then
                 counts[#counts + 1] = #group.windows
-                local gap = TileManager._tileInArea(group.windows, group.area, spacing)
+                local gap = WindowTiling._tileInArea(group.windows, group.area, spacing)
                 usedSpacing = math.min(usedSpacing, gap)
             end
         end
@@ -308,7 +310,7 @@ local function tileWindows(candidates, key, title, label, spacing)
     end
 
     -- 重复平铺仍恢复到第一次操作前的位置，新窗口单独补记。
-    local previous = TileManager.originalLayouts[key]
+    local previous = WindowTiling.originalLayouts[key]
     if previous then
         local byId = {}
         for _, item in ipairs(previous) do byId[item.id] = item end
@@ -319,7 +321,7 @@ local function tileWindows(candidates, key, title, label, spacing)
     end
     sequence = sequence + 1
     original.sequence = sequence
-    TileManager.originalLayouts[key] = original
+    WindowTiling.originalLayouts[key] = original
     notify(title, label .. #windows .. " 个窗口" .. distribution .. spacingText(spacing, usedSpacing))
 end
 
@@ -328,7 +330,7 @@ local function focusedApp()
     return win and win:application()
 end
 
-function TileManager.tile(appName, spacing)
+function WindowTiling.tile(appName, spacing)
     local app
     if appName then app = hs.application.get(appName) else app = focusedApp() end
     if not app then return notify("平铺失败", "应用未找到") end
@@ -337,14 +339,14 @@ function TileManager.tile(appName, spacing)
     tileWindows(app:allWindows(), appName .. "_original", "平铺完成", appName .. " ", spacing)
 end
 
-function TileManager.tileAll(spacing)
+function WindowTiling.tileAll(spacing)
     tileWindows(hs.window.allWindows(), ALL, "全局平铺完成", "共 ", spacing)
 end
 
-function TileManager.tileDevTools(spacing)
-    if TileManager.originalLayouts[DEV] then return TileManager.restoreDevTools() end
+function WindowTiling.tileDevTools(spacing)
+    if WindowTiling.originalLayouts[DEV] then return WindowTiling.restoreDevTools() end
     local windows, apps = {}, {}
-    for _, name in ipairs(TileManager.devToolApps) do
+    for _, name in ipairs(WindowTiling.devToolApps) do
         local app = hs.application.get(name)
         if app then
             apps[#apps + 1] = name
@@ -355,7 +357,7 @@ function TileManager.tileDevTools(spacing)
 end
 
 local function restore(key, label)
-    local original = TileManager.originalLayouts[key]
+    local original = WindowTiling.originalLayouts[key]
     if not original then return notify("恢复失败", "没有找到保存的布局") end
     local byId = {}
     for _, win in ipairs(hs.window.allWindows()) do
@@ -376,66 +378,66 @@ local function restore(key, label)
             end
         end
     end
-    TileManager.originalLayouts[key] = #retry > 0 and retry or nil
+    WindowTiling.originalLayouts[key] = #retry > 0 and retry or nil
     local status = #retry > 0 and "部分窗口写入失败，可重试" or "已恢复"
     notify(status, string.format("%s (%d/%d 个窗口)", label, restored, #original))
 end
 
-function TileManager.restoreDevTools()
+function WindowTiling.restoreDevTools()
     restore(DEV, "开发工具窗口")
 end
 
-function TileManager.restore(appName)
+function WindowTiling.restore(appName)
     restore(appName and appName .. "_original" or ALL, appName or "所有窗口")
 end
 
 -- 同时存在应用和全局快照时，优先撤销最近一次平铺。
-function TileManager.restoreCurrent()
+function WindowTiling.restoreCurrent()
     local app = focusedApp()
     local name = app and app:name()
-    local current = name and TileManager.originalLayouts[name .. "_original"]
-    local global = TileManager.originalLayouts[ALL]
+    local current = name and WindowTiling.originalLayouts[name .. "_original"]
+    local global = WindowTiling.originalLayouts[ALL]
     if current and (not global or current.sequence > global.sequence) then
-        TileManager.restore(name)
+        WindowTiling.restore(name)
     else
-        TileManager.restore()
+        WindowTiling.restore()
     end
 end
 
 -- 设置间距
-function TileManager.setSpacing(spacing)
-    TileManager.config.spacing = spacing or 0
-    notify("平铺间距已设置", "当前间距: " .. TileManager.config.spacing .. "px")
+function WindowTiling.setSpacing(spacing)
+    WindowTiling.config.spacing = spacing or 0
+    notify("平铺间距已设置", "当前间距: " .. WindowTiling.config.spacing .. "px")
 end
 
 -- 平铺当前应用的所有窗口
-function TileManager.tileCurrent(spacing)
-    TileManager.tile(nil, spacing)
+function WindowTiling.tileCurrent(spacing)
+    WindowTiling.tile(nil, spacing)
 end
 
 -- 平铺快捷键：当前应用（Ctrl+Opt+Cmd+T）
 Shortcuts.bind("tileApp", function()
-    TileManager.tileCurrent()
+    WindowTiling.tileCurrent()
 end)
 
 -- 平铺快捷键：所有应用（Ctrl+Opt+Cmd+A）
 Shortcuts.bind("tileAll", function()
-    TileManager.tileAll()
+    WindowTiling.tileAll()
 end)
 
 -- 恢复平铺快捷键（Ctrl+Opt+Cmd+O）
-Shortcuts.bind("untile", TileManager.restoreCurrent)
+Shortcuts.bind("untile", WindowTiling.restoreCurrent)
 
 -- 设置间距快捷键（Ctrl+Opt+Cmd+;）
 Shortcuts.bind("gap", function()
     local button, text = hs.dialog.textPrompt("设置平铺间距",
         "输入间距（像素，可以是负数）：",
-        tostring(TileManager.config.spacing),
+        tostring(WindowTiling.config.spacing),
         "确定", "取消")
     if button == "确定" and text ~= "" then
         local spacing = tonumber(text)
         if spacing ~= nil then
-            TileManager.setSpacing(spacing)
+            WindowTiling.setSpacing(spacing)
         else
             notify("设置失败", "请输入有效的数字")
         end
@@ -444,9 +446,9 @@ end)
 
 -- 切换平铺模式（Ctrl+Opt+Cmd+M）
 Shortcuts.bind("tileMode", function()
-    TileManager.cycleMode()
+    WindowTiling.cycleMode()
 end)
 
 Shortcuts.bind("tileDev", function()
-    TileManager.tileDevTools()
+    WindowTiling.tileDevTools()
 end)

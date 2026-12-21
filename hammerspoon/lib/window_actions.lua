@@ -1,7 +1,10 @@
 -- ============================================
--- Rectangle 核心窗口管理功能
+-- 窗口操作与布局计算
 -- 左/右/上/下半屏、最大化、居中、还原、四角、六分之一、三分之一等
 -- ============================================
+
+local Feedback = require("feedback")
+local log = Feedback.logger("WindowActions")
 
 -- ============================================
 -- 左右半屏循环
@@ -710,13 +713,13 @@ local function moveToOtherScreen()
 
     local currentScreen = win:screen()
     if not currentScreen then
-        print("[MoveScreen] 未获取到当前屏幕")
+        log("未获取到当前屏幕")
         return
     end
 
     local targetScreen = getNextScreen(currentScreen)
     if not targetScreen then
-        Alert.show("只有一个显示器", { timeout = 1 })
+        Feedback.show("❌", "只有一个显示器，无法移动", { timeout = 1 })
         return
     end
 
@@ -735,7 +738,7 @@ local function moveToOtherScreen()
         setWinFrame(win, hs.geometry.rect(newX, newY, oldFrame.w, oldFrame.h))
     end
 
-    print(string.format("[MoveScreen] 已移动到 %s", targetScreen:name() or "?"))
+    log("已移动到 %s", targetScreen:name() or "?")
 end
 
 -- Ctrl+Alt+Cmd + ↓：跨显示器移动（保持布局模式）
@@ -849,7 +852,7 @@ end
 local function swapWithPreviousWindow()
     local win = hs.window.focusedWindow()
     if not win then
-        Alert.show("没有当前窗口", { timeout = 1 })
+        Feedback.show("❌", "没有选中窗口", { timeout = 1 })
         return
     end
 
@@ -858,12 +861,12 @@ local function swapWithPreviousWindow()
         return prev and prev:isStandard()
     end)
     if not ok or not isPrevValid then
-        Alert.show("没有上一个焦点窗口", { timeout = 1 })
+        Feedback.show("❌", "没有上一个窗口", { timeout = 1 })
         return
     end
 
     if prev:id() == win:id() then
-        Alert.show("没有可交换的窗口", { timeout = 1 })
+        Feedback.show("❌", "没有可交换的窗口", { timeout = 1 })
         return
     end
 
@@ -871,7 +874,7 @@ local function swapWithPreviousWindow()
     local screen1 = win:screen()
     local screen2 = prev:screen()
     if not screen1 or not screen2 or screen1:id() ~= screen2:id() then
-        Alert.show("窗口不在同一屏幕，无法交换", { timeout = 1 })
+        Feedback.show("❌", "窗口不在同一屏幕，无法交换", { timeout = 1 })
         return
     end
 

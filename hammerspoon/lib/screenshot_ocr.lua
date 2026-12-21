@@ -7,6 +7,9 @@
 -- 把模型正在吐的字实时显示在顶部提示里，不用干等。
 -- ============================================
 
+local Feedback = require("feedback")
+local log = Feedback.logger("ScreenshotOCR")
+
 local M = {}
 
 -- 用户配置
@@ -28,21 +31,12 @@ M.config = {
 local running = false            -- 同一时间只允许跑一次
 
 -- 显示提示（顶部贴边；同通道新提示自动顶掉旧的，避免重叠）
-local function showAlert(message, timeout)
-    Alert.show(message, {
+local function showAlert(icon, message, timeout, detail)
+    Feedback.show(icon, message, {
         channel = "ocr",
-        edge    = 1,
         timeout = timeout or M.config.alertTimeout,
+        detail = detail,
     })
-end
-
--- 把多行输出压成一行短预览
-local function preview(text, limit)
-    local flat = text:gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
-    if #flat > limit then
-        flat = flat:sub(1, limit) .. "…"
-    end
-    return flat
 end
 
 -- 读进度文件的最后一条记录（ocrmd.py 每行写一个 JSON）
@@ -86,12 +80,12 @@ local function startProgress(startedAt)
                 and now - shownAt >= M.config.previewTick then
                 shownAt = now
                 lastChars = chars
-                showAlert(string.format("⏳ 识别中… %.1fs · %d 字\n%s",
-                    now - startedAt, chars, preview(record.tail or "", 70)), 30)
+                showAlert("⏳", string.format("识别中… %.1f 秒 %d 字", now - startedAt, chars),
+                    30, Feedback.preview(record.tail or "", 70))
             end
         elseif record.p == "scanning" and lastPhase ~= "scanning" and lastPhase ~= "stream" then
             shownAt = now
-            showAlert("⏳ 识别中…", 30)
+            showAlert("⏳", "识别中…", 30)
         end
         lastPhase = record.p
     end)
@@ -102,7 +96,7 @@ end
 -- 拉框截图 → OCR → 剪贴板（可选自动粘贴）
 local function captureAndOcr()
     if running then
-        showAlert("⏳ 上一次识别还没结束", 1.2)
+        showAlert("⏳", "上次识别仍在进行", 1.2)
         return
     end
     running = true
@@ -123,37 +117,34 @@ local function captureAndOcr()
         os.remove(progressPath)
 
         local out = stdout and stdout:gsub("%s+$", "") or ""
-        local err = stderr and stderr:gsub("%s+$", "") or false
 
         if exitCode ~= 0 then
-            local reason = (err ~= false and err ~= "") and preview(err, 200)
+            local err = (stderr or ""):gsub("%s+$", "")
+            local reason = err ~= "" and Feedback.preview(err, 100)
                 or ("脚本退出码 " .. tostring(exitCode))
-            showAlert("❌ OCR 失败\n" .. reason, 4)
-            print(string.format("[OcrShot] 失败 | exit=%s | %s", tostring(exitCode), reason))
+            showAlert("❌", "识别失败", 4, reason)
+            log("识别失败 exit=%s%s", tostring(exitCode), err ~= "" and (" " .. reason) or "")
             return
         end
 
         if out == "" then
             -- 用户按 Esc 取消了选区，静默收场
-            print("[OcrShot] 已取消（未选中区域）")
+            log("已取消（未选中区域）")
             return
         end
 
-        local function announce(prefix)
-            showAlert(prefix .. " " .. preview(out, M.config.previewLen))
-        end
-
+        local preview = Feedback.preview(out, M.config.previewLen)
+        local count = utf8.len(out) or #out
         if M.config.autoPaste then
             -- 先发 ⌘V 再报结果；剪贴板此时已经被 ocrmd 写好，焦点也稳了
             AutoPolicy.async.after(0.15, function()
                 hs.eventtap.keyStroke({"cmd"}, "v")
-                announce("✅ 已粘贴")
+                showAlert("✅", "已粘贴", nil, preview)
+                log("已粘贴 %d 个字符", count)
             end)
-            print(string.format("[OcrShot] 完成 | %d 字符 | 已自动 ⌘V", #out))
         else
-            -- announce("✅ 已复制到剪贴板")
-            -- print(string.format("[OcrShot] 完成 | %d 字符", #out))
-            announce(string.format("✅", #out))
+            showAlert("✅", preview)
+            log("已复制 %d 个字符", count)
         end
     end)
 end
@@ -170,7 +161,6 @@ function M.trigger()
     captureAndOcr()
 end
 
-print(string.format("[OcrShot] 已加载 | %s+%s → %s",
-    table.concat(M.config.hotkey, "+"), M.config.key, M.config.script))
+log("已加载 快捷键 %s script=%s", Shortcuts.get("ocr").label, M.config.script)
 
 return M

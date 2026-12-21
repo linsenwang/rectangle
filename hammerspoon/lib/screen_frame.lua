@@ -16,6 +16,8 @@
 -- 屏幕监听主动刷新，最后一种由低频兜底检查覆盖。
 -- ============================================
 
+local log = require("feedback").logger("ScreenFrame")
+
 ScreenFrame = ScreenFrame or {}
 
 local M = ScreenFrame
@@ -23,7 +25,7 @@ local M = ScreenFrame
 local mt = hs.getObjectMetatable("hs.screen")
 local originalFrame = mt and mt.frame
 if not originalFrame then
-    print("[ScreenFrame] 无法取得 hs.screen 元表，跳过可用区域修正")
+    log("无法取得 hs.screen 元表，跳过可用区域修正")
     return
 end
 
@@ -33,10 +35,6 @@ local cacheAt = -math.huge
 local querying = false
 local pending, retryTimer
 local changeTimers = {}
-
-local function log(msg)
-    print("[ScreenFrame] " .. msg)
-end
 
 -- 必须起一个独立的 osascript 进程：hs.osascript.javascript 是在
 -- Hammerspoon 进程内用 NSAppleScript 跑的，读到的 NSScreen 值和
@@ -139,7 +137,7 @@ local function query()
         -- 显示器变化时 WindowProfile 自带 1.2 秒去抖，不要把重排提前到菜单栏变化之前。
         if (changed or request.reapply) and WindowProfile and WindowProfile.initialRecorded
             and not WindowProfile.pending then
-            log(request.reason .. "：按真实可用区域重排窗口")
+            log(request.reason .. " 按真实可用区域重排窗口")
             WindowProfile.scheduleReapply(0.2)
         end
     end, 5)

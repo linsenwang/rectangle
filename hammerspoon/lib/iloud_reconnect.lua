@@ -14,7 +14,10 @@
 -- 快捷键：Ctrl+Option+Cmd+B 手动重连
 -- ============================================
 
-IloudFix = IloudFix or {}
+local log = require("feedback").logger("IloudReconnect")
+
+IloudReconnect = IloudReconnect or IloudFix or {}
+_G.IloudFix = IloudReconnect  -- 兼容原控制台接口
 
 local config = {
     namePattern = "iLoud Micro%-Monitor",   -- 输出设备名（Lua 模式匹配）
@@ -29,10 +32,6 @@ local config = {
     cooldown = 90,         -- 两次重连的最小间隔，也用来忽略自己重连引起的变化
     notifyOnFix = false,   -- 重连成功是否发通知（默认只在日志里记一笔）
 }
-
-local function log(msg)
-    print("[IloudFix] " .. msg)
-end
 
 -- ============================================
 -- 异步执行与定时器：统一走 AutoPolicy.async（内部保留引用，避免被 GC 回收）
@@ -82,7 +81,7 @@ local function connect(attemptsLeft)
         end
 
         state.busy = false
-        log("重连失败：" .. detail)
+        log("重连失败 " .. detail)
         notify("iLoud 自动重连失败", "音箱没连上，请手动连接一次")
     end, 15)
 end
@@ -100,7 +99,7 @@ local function reconnect(reason, force)
 
     state.busy = true
     state.lastFixAt = now
-    log("开始重连：" .. reason)
+    log("开始重连 " .. reason)
 
     run(config.blueutil, {"--disconnect", config.address}, function()
         after(config.reconnectGap, function()
@@ -109,7 +108,7 @@ local function reconnect(reason, force)
     end, 10)
 end
 
-function IloudFix.reconnect()
+function IloudReconnect.reconnect()
     reconnect("手动触发", true)
 end
 
@@ -118,22 +117,22 @@ end
 -- ============================================
 
 local watcher = hs.audiodevice.watcher
-if IloudFix.stopWatching then IloudFix.stopWatching() end
+if IloudReconnect.stopWatching then IloudReconnect.stopWatching() end
 
 local function checkDevice()
     local present = findDevice() ~= nil
     if present == state.present then return end
     state.present = present
-    async.cancel(IloudFix.pendingAction)
-    IloudFix.pendingAction = nil
+    async.cancel(IloudReconnect.pendingAction)
+    IloudReconnect.pendingAction = nil
     if not present then
         log("iLoud 输出设备已移除")
         return
     end
     if state.busy then return end
     log("iLoud 输出设备已出现，准备由 Mac 侧重连")
-    IloudFix.pendingAction = after(config.actionDelay, function()
-        IloudFix.pendingAction = nil
+    IloudReconnect.pendingAction = after(config.actionDelay, function()
+        IloudReconnect.pendingAction = nil
         if state.busy or not findDevice() then return end
         reconnect("新连接", false)
     end)
@@ -144,12 +143,12 @@ local function deviceChanged(event)
     if event == "dev#" or event == "dOut" or event == "sOut" then checkTimer:start() end
 end
 
-function IloudFix.stopWatching()
-    if IloudFix.watching then watcher.setCallback(nil) end
+function IloudReconnect.stopWatching()
+    if IloudReconnect.watching then watcher.setCallback(nil) end
     checkTimer:stop()
-    async.cancel(IloudFix.pollTimer)
-    async.cancel(IloudFix.pendingAction)
-    IloudFix.watching, IloudFix.pollTimer, IloudFix.pendingAction = false, nil, nil
+    async.cancel(IloudReconnect.pollTimer)
+    async.cancel(IloudReconnect.pendingAction)
+    IloudReconnect.watching, IloudReconnect.pollTimer, IloudReconnect.pendingAction = false, nil, nil
 end
 
 -- 启动时已经在连的不动它，避免每次重载配置都断一次。
@@ -157,16 +156,16 @@ state.present = findDevice() ~= nil
 if watcher and not watcher.isRunning() then
     watcher.setCallback(deviceChanged)
     watcher.start()
-    IloudFix.watching = watcher.isRunning()
-    if not IloudFix.watching then watcher.setCallback(nil) end
+    IloudReconnect.watching = watcher.isRunning()
+    if not IloudReconnect.watching then watcher.setCallback(nil) end
 end
-if not IloudFix.watching then
+if not IloudReconnect.watching then
     log("音频监听不可用，改用低频检查")
-    IloudFix.pollTimer = async.every(config.fallbackInterval, checkDevice)
+    IloudReconnect.pollTimer = async.every(config.fallbackInterval, checkDevice)
 end
 
 Shortcuts.bind("speaker", function()
-    IloudFix.reconnect()
+    IloudReconnect.reconnect()
 end)
 
-log("已启动：iLoud 连上后自动由 Mac 侧重连一次（Ctrl+Option+Cmd+B 手动重连）")
+log("已启动 连接后自动重连一次 手动重连 %s", Shortcuts.get("speaker").label)

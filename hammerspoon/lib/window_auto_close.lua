@@ -14,11 +14,14 @@
 -- 关闭用 win:close()，不会结束应用进程；全屏窗口默认跳过，
 -- 避免误关正在视频通话 / 屏幕共享 / 全屏播放的窗口。
 
+local log = require("feedback").logger("WindowAutoClose")
+
 local DEFAULT_IDLE_SECONDS = 60
 
 -- 重载配置时先停掉上一次的监听与定时器，避免重复触发
-if _G.AutoClose and _G.AutoClose.stop then
-    pcall(_G.AutoClose.stop)
+local previous = _G.WindowAutoClose or _G.AutoClose
+if previous and previous.stop then
+    pcall(previous.stop)
 end
 -- 兼容旧版 QQ 专用模块
 if _G.QQAutoClose and _G.QQAutoClose.stop then
@@ -27,7 +30,8 @@ if _G.QQAutoClose and _G.QQAutoClose.stop then
 end
 
 local M = {}
-_G.AutoClose = M
+_G.WindowAutoClose = M
+_G.AutoClose = M  -- 兼容原控制台接口
 
 local rules = {}       -- { key, idleSeconds, closeFullScreen }
 local states = {}      -- key -> { timer }
@@ -36,10 +40,6 @@ local windowFilter = nil
 
 local function cfg()
     return AutoCloseConfig or {}
-end
-
-local function log(fmt, ...)
-    print("[AutoClose] " .. string.format(fmt, ...))
 end
 
 local function lower(s)
@@ -66,7 +66,7 @@ local function buildRules()
                 rule.closeFullScreen = value.closeFullScreen
             end
         else
-            log("忽略无效配置: " .. tostring(key))
+            log("忽略无效配置 " .. tostring(key))
             rule = nil
         end
 
@@ -160,8 +160,7 @@ local function closeWindows(app, rule)
     end
 
     if closed > 0 or failed > 0 or skippedFullScreen > 0 then
-        log(string.format("%s: 关闭窗口 成功 %d，失败 %d，跳过的全屏窗口 %d",
-            rule.key, closed, failed, skippedFullScreen))
+        log("%s 关闭窗口 成功 %d 失败 %d 跳过全屏 %d", rule.key, closed, failed, skippedFullScreen)
     end
     return closed
 end
@@ -339,4 +338,4 @@ local names = {}
 for _, rule in ipairs(rules) do
     table.insert(names, string.format("%s=%ds", rule.key, rule.idleSeconds))
 end
-log("已启动：" .. table.concat(names, ", ") .. "（后台闲置后关闭窗口，不退出应用）")
+log("已启动 " .. table.concat(names, ", ") .. "（后台闲置后关闭窗口，不退出应用）")

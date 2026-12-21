@@ -1,4 +1,5 @@
 -- lua tests/core.lua。覆盖异步异常、音频设备事件和快捷键注册，无外部依赖。
+package.path = "./lib/?.lua;" .. package.path
 local timers, task, behavior = {}, nil, "ok"
 local function timer(delay, fn)
     local t = {delay=delay, fn=fn}
@@ -58,29 +59,29 @@ hs.audiodevice = {
         start=function() active=true end},
     allOutputDevices=function() scans=scans+1 return devices end,
 }
-dofile("lib/iloud_fix.lua")
-assert(active and not IloudFix.pollTimer and scans==1)
+dofile("lib/iloud_reconnect.lua")
+assert(active and not IloudReconnect.pollTimer and scans==1)
 local check=timers[#timers]
 devices={{name=function() return "iLoud Micro-Monitor" end}}
 watch("dev#")
 watch("dOut")
 check:fire()
-assert(scans==2 and IloudFix.pendingAction)
-local action=IloudFix.pendingAction
+assert(scans==2 and IloudReconnect.pendingAction)
+local action=IloudReconnect.pendingAction
 devices={}
 watch("dev#")
 check:fire()
-assert(not action.active and not IloudFix.pendingAction)
+assert(not action.active and not IloudReconnect.pendingAction)
 devices={{name=function() return "iLoud Micro-Monitor" end}}
 watch("dev#")
 check:fire()
-IloudFix.pendingAction:fire()
+IloudReconnect.pendingAction:fire()
 assert(task.args[1]=="--disconnect")
 task.callback(0)
 timers[#timers]:fire()
 assert(task.args[1]=="--connect")
 task.callback(0)
-IloudFix.stopWatching()
+IloudReconnect.stopWatching()
 assert(not active)
 print("core OK")
 
@@ -107,19 +108,19 @@ hs.network = {
         return {Link={Active=wired},IPv4={Addresses={"192.168.8.12"}}}
     end,
 }
-dofile("lib/wifi_bluetooth.lua")
-assert(WifiBluetooth.wiredStore==store and WifiBluetooth.wiredTimer.delay==300)
+dofile("lib/bluetooth_auto_on.lua")
+assert(BluetoothAutoOn.wiredStore==store and BluetoothAutoOn.wiredTimer.delay==300)
 wired=true
 networkEvent()
 networkEvent()
-WifiBluetooth.wiredDebounce:fire()
+BluetoothAutoOn.wiredDebounce:fire()
 timers[#timers]:fire()
 assert(task.args[1]=="--power")
 wired=false
 task.callback(0,"0")
 assert(task.args[1]=="--power")
 ssid="TP-Link_1145"
-WifiBluetooth.watcher:fire()
+BluetoothAutoOn.watcher:fire()
 timers[#timers]:fire()
 task.callback(0,"0")
 assert(task.args[1]=="-p" and task.args[2]=="1")

@@ -1,4 +1,5 @@
 -- lua tests/config.lua。用模拟的窗口和辅助功能对象检查配置及窗口操作。
+package.path = "./lib/?.lua;" .. package.path
 local time, current, front, reads = 0, nil, nil, 0
 local ax = { AXEnhancedUserInterface = true }
 hs = {
@@ -17,7 +18,7 @@ hs = {
 dofile("lib/config.lua")
 assert(CONFIG_PATH == hs.configdir and EDGEDOCK_STATE_FILE == CONFIG_PATH .. "edge_dock_state.json")
 assert(not windowStateCleanupTimer and not getAppMargin)
-dofile("lib/window_utils.lua")
+dofile("lib/window_geometry.lua")
 dofile("lib/window_focus.lua")
 
 local function screen(id, name)

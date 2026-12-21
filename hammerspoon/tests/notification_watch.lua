@@ -1,4 +1,5 @@
--- lua tests/notification.lua。模拟通知中心，无实际剪贴板、文件写入和脚本执行。
+-- lua tests/notification_watch.lua。模拟通知中心，无实际剪贴板、文件写入和脚本执行。
+package.path = "./lib/?.lua;" .. package.path
 local output, timers, callback, log = {}, {}, nil, print
 print = function(s) table.insert(output, s) end
 local function nop() end
@@ -27,6 +28,7 @@ local function fire()
         end
     end
 end
+local shown
 local clipboard, revision, sent, runs = "", 0, 0, 0
 hs = {
     timer = {doAfter=after, secondsSinceEpoch=function() return 100 end},
@@ -40,7 +42,7 @@ hs = {
         assert(key=="v" and target==app)
         sent=sent+1
     end},
-    alert={show=nop},
+    alert={show=function(text) shown = text end},
 }
 dofile("lib/auto_policy.lua")
 AutoPolicy.async.run=function(_, _, cb) runs=runs+1 cb(0) end
@@ -64,7 +66,7 @@ local function banner(text)
         AXIdentifier="id"..id }))
 end
 banner("信息，验证码 123456")
-assert(clipboard=="123456")
+assert(clipboard=="123456" and shown=="✅ 123456")
 window=2
 fire()
 assert(sent==0)
@@ -100,4 +102,4 @@ assert(saves == 2, "写入失败后停止监听时重试")
 fire()
 assert(sent==1)
 assert(not table.concat(output):match("%d%d%d%d") and not table.concat(output):find("QQ音乐"))
-log("notification OK")
+log("notification_watch OK")

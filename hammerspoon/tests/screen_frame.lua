@@ -1,4 +1,5 @@
--- 在 hammerspoon/ 下执行 lua tests/screen.lua。虚拟时间、任务和屏幕，不会改变系统设置。
+-- 在 hammerspoon/ 下执行 lua tests/screen_frame.lua。虚拟时间、任务和屏幕，不会改变系统设置。
+package.path = "./lib/?.lua;" .. package.path
 local time, queue = 0, {}
 local function after(delay, fn)
     local timer = { at = time + delay, fn = fn }
@@ -193,4 +194,4 @@ advance(299)
 assert(#frames == settled, "稳定后仍在高频查询")
 advance(1)
 assert(#frames == settled + 1)
-print("screen OK")
+print("screen_frame OK")

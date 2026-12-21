@@ -1,4 +1,5 @@
--- lua tests/tiling.lua。模拟三块屏幕，验证平铺、切换模式和快捷键撤销。
+-- lua tests/window_tiling.lua。模拟三块屏幕，验证平铺、切换模式和快捷键撤销。
+package.path = "./lib/?.lua;" .. package.path
 local function rect(x,y,w,h) return {x=x, y=y, w=w, h=h} end
 local function screen(id)
     return {id = function() return id end,
@@ -47,22 +48,22 @@ hs = {
     mouse = {getCurrentScreen = function() return mouse end},
 }
 TilingConfig = {mode="single", layout="row", minWindowWidth=0, spacing=0}
-dofile("lib/window_utils.lua")
-dofile("lib/tiling.lua")
+dofile("lib/window_geometry.lua")
+dofile("lib/window_tiling.lua")
 
 -- 不能整除的区域无缝覆盖，包括负原点、最后一列和网格最后一行。
 local area = rect(-1000, 10, 1000, 799)
 for count = 2, 9 do
-    local rs = TileManager.layoutRects(count, area)
+    local rs = WindowTiling.layoutRects(count, area)
     assert(rs[1].x == -1000 and rs[count].x + rs[count].w == 0)
     for i = 2, count do assert(rs[i-1].x + rs[i-1].w == rs[i].x) end
 end
 TilingConfig.layout = "grid"
-local grid = TileManager.layoutRects(3, area)
+local grid = WindowTiling.layoutRects(3, area)
 assert(grid[3].x == -750 and grid[3].y == grid[1].y + grid[1].h)
 TilingConfig.layout = "row"
 TilingConfig.minWindowWidth = 600
-local row, gap = TileManager.layoutRects(5, rect(0,0,2560,1440))
+local row, gap = WindowTiling.layoutRects(5, rect(0,0,2560,1440))
 assert(row[1].w == 600 and row[2].x == 490 and row[5].x == 1960 and gap < 0)
 TilingConfig.minWindowWidth = 0
 
@@ -85,12 +86,12 @@ assert(a.bounds.x == 10 and b.bounds.x == 20 and d.bounds.x == 40)
 keys.tileMode()
 mouse = nil
 keys.tileDev()
-assert(not next(TileManager.originalLayouts))
+assert(not next(WindowTiling.originalLayouts))
 mouse = right
 keys.tileDev()
 assert(a.bounds.x == 2000 and d.bounds.x == 2750)
 keys.tileDev()
-assert(a.bounds.x == 10 and d.bounds.x == 40 and not next(TileManager.originalLayouts))
+assert(a.bounds.x == 10 and d.bounds.x == 40 and not next(WindowTiling.originalLayouts))
 
 keys.tileApp()
 local added = window(code, right)
@@ -99,7 +100,7 @@ EdgeDock.slots[3] = {winId = b:id()}
 local before = b.writes
 keys.untile()
 assert(a.bounds.x == 10 and added.bounds.x == 60 and b.writes == before and docked.writes == 0)
-assert(not next(TileManager.originalLayouts))
+assert(not next(WindowTiling.originalLayouts))
 
 -- 撤销时只遍历一次窗口。重试只补写失败的窗口，跳过已被其他进程复用的 ID。
 keys.tileAll()
@@ -108,10 +109,10 @@ a.setFrame = function() error("mock AX failure") end
 d.application = function() return code end
 scans = 0
 keys.untile()
-assert(scans == 1 and #TileManager.originalLayouts._all_windows_ == 1)
+assert(scans == 1 and #WindowTiling.originalLayouts._all_windows_ == 1)
 assert(c.bounds.x == 30 and d.bounds.x ~= 40)
 local cWrites = c.writes
 a.setFrame = setFrame
 keys.untile()
-assert(a.bounds.x == 10 and c.writes == cWrites and not next(TileManager.originalLayouts))
-print("tiling OK")
+assert(a.bounds.x == 10 and c.writes == cWrites and not next(WindowTiling.originalLayouts))
+print("window_tiling OK")

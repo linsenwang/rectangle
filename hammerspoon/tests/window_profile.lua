@@ -1,4 +1,5 @@
--- 在 hammerspoon 目录中运行 lua tests/profile.lua。仅模拟事件，不操作实际窗口。
+-- 在 hammerspoon 目录中运行 lua tests/window_profile.lua。仅模拟事件，不操作实际窗口。
+package.path = "./lib/?.lua;" .. package.path
 local t, timers, point, down, tap, poll = 100, {}, {}, false
 local function timer(delay, fn, repeating)
     local obj = { delay = delay, fn = fn, repeating = repeating }
@@ -80,7 +81,7 @@ local function button(pressed,x,y)
 end
 
 dofile("lib/config.lua")
-dofile("lib/window_utils.lua")
+dofile("lib/window_geometry.lua")
 dofile("lib/window_focus.lua")
 margin = {left=0,right=0,top=0,bottom=0,inner=0}
 local preview, draws = nil, 0
@@ -97,7 +98,7 @@ hs.canvas = {
 }
 dofile("lib/shortcuts.lua")
 dofile("lib/auto_policy.lua")
-dofile("lib/rectangle.lua")
+dofile("lib/window_actions.lua")
 dofile("lib/mouse_snap.lua")
 dofile("lib/window_profile.lua")
 local p = WindowProfile
@@ -317,4 +318,4 @@ p.reapplyAll()
 assert(hidden == 1 and EdgeDock.slots[2].mode.type == 'left-half')
 subs.destroyed(c)
 assert(not p.tags[3] and not p.snapshots[3])
-print("profile / mouse snap OK")
+print("window_profile OK")

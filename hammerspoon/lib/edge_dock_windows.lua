@@ -1,4 +1,8 @@
 -- Edge Dock 停靠、预览、隐藏和恢复窗口
+local Feedback = require("feedback")
+local logClear = Feedback.logger("EdgeDock", "清理槽位")
+local log = Feedback.logger("EdgeDock")
+
 return function(EdgeDock)
     local after = EdgeDock.after
 
@@ -115,7 +119,7 @@ return function(EdgeDock)
             winY = screen.y + screen.h - frame.h
         end
 
-        print(string.format("[EdgeDock] 槽位%d: y=%.0f, h=%.0f, 窗口高=%.0f, winY=%.0f", slotIndex, sy, sh, frame.h, winY))
+        log("槽位 %d y=%.0f h=%.0f 窗口高=%.0f winY=%.0f", slotIndex, sy, sh, frame.h, winY)
 
         -- 计算窗口显示位置（靠右）
         local showX = screen.x + screen.w - frame.w
@@ -151,7 +155,7 @@ return function(EdgeDock)
             EdgeDock.slots[slotIndex].lastWinFrame = {x = showX, y = winY, w = frame.w, h = frame.h}
             -- 将窗口置顶
             win:raise()
-            print(string.format("[EdgeDock] 槽位%d: 鼠标在窗口内，自动显示窗口", slotIndex))
+            log("槽位 %d 鼠标在窗口内，自动显示窗口", slotIndex)
         else
             -- 隐藏到当前屏幕右下角（只露出1x1像素，保持尺寸）
             local hideX = screen.x + screen.w - 1
@@ -170,7 +174,6 @@ return function(EdgeDock)
         local slot = EdgeDock.slots[slotIndex]
         if not slot then return end
 
-        local prefix = EdgeDock.logPrefix()
         local win = slot.win
 
         -- 尝试通过 winId 重新获取
@@ -198,7 +201,7 @@ return function(EdgeDock)
         end
 
         if win and slot.originalFrame then
-            print(prefix .. " [CLEAR_SLOT] 槽位 " .. slotIndex .. " (" .. (slot.appName or "unknown") .. ") 窗口仍存在，恢复到原位置")
+            logClear("槽位 " .. slotIndex .. " " .. (slot.appName or "unknown") .. " 窗口仍存在，恢复到原位置")
             local restoreFrame = slot.originalFrame
             -- 不保存大小时，只恢复位置，保留当前（用户调整过的）大小
             if not EdgeDock.config.saveWindowSize then
@@ -207,7 +210,7 @@ return function(EdgeDock)
             end
             setWinFrame(win, restoreFrame)
         else
-            print(prefix .. " [CLEAR_SLOT] 槽位 " .. slotIndex .. " (" .. (slot.appName or "unknown") .. ") 窗口已不存在，直接清理")
+            logClear("槽位 " .. slotIndex .. " " .. (slot.appName or "unknown") .. " 窗口已不存在，直接清理")
         end
 
         EdgeDock.setSlot(slotIndex, nil)
@@ -274,7 +277,7 @@ return function(EdgeDock)
         -- 更新引用
         slot.win = win
 
-        print(string.format("[EdgeDock] 显示槽位%d, winY=%.0f", slotIndex, slot.winY))
+        log("显示槽位 %d winY=%.0f", slotIndex, slot.winY)
 
         -- 先隐藏其他所有正在显示的窗口（单选模式）
         for i = 1, EdgeDock.config.maxSlots do
@@ -400,7 +403,7 @@ return function(EdgeDock)
             setWinFrame(win, restoreFrame)
             if focus then win:focus() end
         else
-            print("[EdgeDock] 恢复时窗口已失效: " .. (slot.appName or "unknown"))
+            log("恢复时窗口已失效 " .. (slot.appName or "unknown"))
         end
 
         EdgeDock.setSlot(slotIndex, nil)
@@ -433,7 +436,7 @@ return function(EdgeDock)
                         local newX = winScreenFrame.x + (winScreenFrame.w - frame.w) / 2
                         local newY = winScreenFrame.y + (winScreenFrame.h - frame.h) / 2
                         setWinFrame(win, hs.geometry.rect(newX, newY, frame.w, frame.h))
-                        print("[EdgeDock] 恢复窗口: " .. (win:application():name() or "Unknown"))
+                        log("恢复窗口 " .. (win:application():name() or "Unknown"))
                     end
                 end
             end

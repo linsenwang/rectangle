@@ -77,7 +77,7 @@ function findWeChatMainWindow() if mainReady then return win end end
 EDGEDOCK_STATE_FILE = os.tmpname()
 require("auto_policy")
 require("edge_dock")
-require("auto_dock")
+require("edge_dock_automation")
 local slotFrame, slotScreen = EdgeDock.getSlotScreenFrame({screenId=1})
 assert(slotScreen == screen and slotFrame.w == 1440)
 local _, fallbackScreen = EdgeDock.getSlotScreenFrame({screenId=99})

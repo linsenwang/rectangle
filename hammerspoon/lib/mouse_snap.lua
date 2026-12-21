@@ -20,6 +20,8 @@
 --      首次进入热区及时刷新，持续停留时做 80ms 节流。
 -- ============================================
 
+local log = require("feedback").logger("MouseSnap")
+
 local M = {}
 
 local cfg = MouseSnapConfig or {}
@@ -479,7 +481,7 @@ function M.start()
         return false
     end)
     buttonTap:start()
-    print("[MouseSnap] 鼠标贴边吸附已启动")
+    log("鼠标贴边吸附已启动")
 end
 
 function M.stop()
@@ -488,7 +490,7 @@ function M.stop()
     buttonTap, pollTimer = nil, nil
     cancelPending()
     resetState()
-    print("[MouseSnap] 鼠标贴边吸附已停止")
+    log("鼠标贴边吸附已停止")
 end
 
 function M.isRunning()

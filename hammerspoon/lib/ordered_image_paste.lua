@@ -10,6 +10,9 @@
 --   3. 等待图片一张张贴完；中途再按一次 ⌃⌥⌘P 可取消
 -- ============================================
 
+local Feedback = require("feedback")
+local log = Feedback.logger("OrderedImagePaste")
+
 local M = {}
 
 M.config = {
@@ -38,13 +41,13 @@ local state = {
     total     = 0,
 }
 
-local function showAlert(message, timeout)
+local function showAlert(icon, message, timeout, detail)
     if not M.config.showAlert then
         return
     end
-    Alert.show(message, {
+    Feedback.show(icon, message, {
         channel = "ordered_paste",
-        edge    = 1,
+        detail  = detail,
         timeout = timeout or 1.8,
     })
 end
@@ -132,13 +135,14 @@ local function restoreClipboard()
     end
 end
 
-local function finish(message)
+local function finish(icon, message)
     stopTimer()
     local pasted = state.index - 1
     state.running = false
     restoreClipboard()
-    showAlert(string.format("%s %d 张", message, pasted), 2.2)
-    print(string.format("[OrderedPaste] %s %d 张", message, pasted))
+    local result = string.format("%s %d 张", message, pasted)
+    showAlert(icon, result, 2.2)
+    log(result)
 end
 
 local step
@@ -148,7 +152,7 @@ step = function()
         return
     end
     if state.index > state.total then
-        finish("✅ 已按顺序粘贴")
+        finish("✅", "已按顺序粘贴")
         return
     end
 
@@ -156,7 +160,7 @@ step = function()
     local object = item.url and {url = item.url} or item.image
     local called, written = pcall(hs.pasteboard.writeObjects, {object})
     if not called or not written then
-        finish("❌ 写入剪贴板失败，已粘贴")
+        finish("❌", "写入剪贴板失败，已粘贴")
         return
     end
 
@@ -175,13 +179,13 @@ function M.run()
     if state.running then
         state.running = false
         stopTimer()
-        finish("⏹ 已取消，已粘贴")
+        finish("⏹", "已取消，已粘贴")
         return
     end
 
     local items, restore = collect()
     if not items or #items == 0 then
-        showAlert("剪贴板里没有图片\n先在 Finder 选中图片按 ⌘C", 2.5)
+        showAlert("❌", "剪贴板里没有图片", 2.5, "先在 Finder 选中图片按 ⌘C")
         return
     end
 
@@ -192,8 +196,8 @@ function M.run()
     state.index = 1
     state.total = #items
 
-    print(string.format("[OrderedPaste] 开始 | %d 张 | 间隔 %.2fs", state.total, M.config.interval))
-    showAlert(string.format("📋 按顺序粘贴 %d 张…（再按一次取消）", state.total),
+    log("开始粘贴 %d 张 间隔 %.2f 秒", state.total, M.config.interval)
+    showAlert("📋", string.format("按顺序粘贴 %d 张… 再按一次取消", state.total),
         (M.config.settle + M.config.interval) * state.total + 2)
     step()
 end
@@ -211,7 +215,6 @@ M.hotkey = Shortcuts.bind("paste", M.run)
 _G.OrderedPasteRun = M.run
 _G.OrderedPasteCancel = M.cancel
 
-print(string.format("[OrderedPaste] 已加载 | %s+%s → 按顺序逐张粘贴图片",
-    table.concat(M.config.hotkey, "+"), M.config.key))
+log("已加载 快捷键 %s", Shortcuts.get("paste").label)
 
 return M

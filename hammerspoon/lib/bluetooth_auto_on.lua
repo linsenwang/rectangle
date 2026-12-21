@@ -4,7 +4,10 @@
 -- macOS 14+ 读取 SSID 需授予 Hammerspoon 定位权限
 -- ============================================
 
-WifiBluetooth = WifiBluetooth or {}
+local log = require("feedback").logger("BluetoothAutoOn")
+
+BluetoothAutoOn = BluetoothAutoOn or WifiBluetooth or {}
+_G.WifiBluetooth = BluetoothAutoOn  -- 兼容原控制台接口
 
 local config = {
     -- 匹配的 SSID（Lua 模式，按小写比较），例如 ResNet / ResNet-5G / ResNet-2.4G
@@ -16,10 +19,6 @@ local config = {
     wiredPollInterval = 300,         -- 补查可能遗漏的网络事件（秒）
     blueutil = "/opt/homebrew/bin/blueutil",
 }
-
-local function log(msg)
-    print("[WifiBluetooth] " .. msg)
-end
 
 local function ssidMatches(ssid)
     if not ssid then return false end
@@ -115,7 +114,7 @@ local function checkSSIDAccess()
     if ssidPermissionWarned or not wifiPowered() then return end
     if currentSSID() ~= nil then return end
     ssidPermissionWarned = true
-    log("ERROR: 读取不到当前 Wi-Fi 名称，Hammerspoon 缺少定位权限；请在 系统设置 > 隐私与安全性 > 定位服务 中允许 Hammerspoon")
+    log("无法读取当前 Wi-Fi 名称，Hammerspoon 缺少定位权限；请在 系统设置 > 隐私与安全性 > 定位服务 中允许 Hammerspoon")
 end
 
 -- 延迟执行前再次确认仍连着目标网络，避免刚连上又切走时误开
@@ -135,10 +134,10 @@ local function checkAndEnable(label, stillConnected)
 end
 
 local lastSSID = currentSSID()
-log("启动时读取到 Wi-Fi：" .. tostring(lastSSID))
+log("启动时读取到 Wi-Fi " .. tostring(lastSSID))
 
 local lastWired = currentWired()
-log("启动时读取到有线网络：" .. tostring(lastWired))
+log("启动时读取到有线网络 " .. tostring(lastWired))
 
 local function handleWifiChange()
     local ssid = currentSSID()
@@ -148,11 +147,11 @@ local function handleWifiChange()
     lastSSID = ssid
 
     if not ssidMatches(ssid) then
-        log("Wi-Fi 切换：" .. tostring(previous) .. " -> " .. tostring(ssid))
+        log("Wi-Fi 切换 " .. tostring(previous) .. " → " .. tostring(ssid))
         return
     end
 
-    log("Wi-Fi 切换：" .. tostring(previous) .. " -> " .. ssid)
+    log("Wi-Fi 切换 " .. tostring(previous) .. " → " .. ssid)
     checkAndEnable(ssid, function()
         return ssidMatches(currentSSID())
     end)
@@ -166,41 +165,41 @@ local function handleWiredChange()
     lastWired = ifName
 
     if not ifName then
-        log("有线网络断开：" .. tostring(previous) .. " -> nil")
+        log("有线网络断开 " .. tostring(previous) .. " → nil")
         return
     end
 
-    log("有线网络接入：" .. tostring(previous) .. " -> " .. ifName)
+    log("有线网络接入 " .. tostring(previous) .. " → " .. ifName)
     local label = "有线网络 (" .. ifName .. ")"
     checkAndEnable(label, function()
         return currentWired() == ifName
     end)
 end
 
-if WifiBluetooth.watcher then
-    WifiBluetooth.watcher:stop()
+if BluetoothAutoOn.watcher then
+    BluetoothAutoOn.watcher:stop()
 end
 
-WifiBluetooth.watcher = hs.wifi.watcher.new(handleWifiChange)
-WifiBluetooth.watcher:start()
+BluetoothAutoOn.watcher = hs.wifi.watcher.new(handleWifiChange)
+BluetoothAutoOn.watcher:start()
 
-if WifiBluetooth.wiredTimer then
-    WifiBluetooth.wiredTimer:stop()
+if BluetoothAutoOn.wiredTimer then
+    BluetoothAutoOn.wiredTimer:stop()
 end
 
 -- 一次插拔通常同时改变 Link 和 IPv4，合并连续通知。
-if WifiBluetooth.wiredStore then WifiBluetooth.wiredStore:stop() end
-if WifiBluetooth.wiredDebounce then WifiBluetooth.wiredDebounce:stop() end
-WifiBluetooth.wiredDebounce = hs.timer.delayed.new(0.5, handleWiredChange)
+if BluetoothAutoOn.wiredStore then BluetoothAutoOn.wiredStore:stop() end
+if BluetoothAutoOn.wiredDebounce then BluetoothAutoOn.wiredDebounce:stop() end
+BluetoothAutoOn.wiredDebounce = hs.timer.delayed.new(0.5, handleWiredChange)
 local watching, store = pcall(function()
     return hs.network.configuration.open()
         :monitorKeys({"State:/Network/Interface/[^/]+/Link", "State:/Network/Interface/[^/]+/IPv4"}, true)
-        :setCallback(function() WifiBluetooth.wiredDebounce:start() end)
+        :setCallback(function() BluetoothAutoOn.wiredDebounce:start() end)
         :start()
 end)
-WifiBluetooth.wiredStore = watching and store or nil
-if not WifiBluetooth.wiredStore then log("网络事件监听不可用，切换到轮询") end
-WifiBluetooth.wiredTimer = hs.timer.doEvery(WifiBluetooth.wiredStore and config.wiredPollInterval or 5,
+BluetoothAutoOn.wiredStore = watching and store or nil
+if not BluetoothAutoOn.wiredStore then log("网络事件监听不可用，切换到轮询") end
+BluetoothAutoOn.wiredTimer = hs.timer.doEvery(BluetoothAutoOn.wiredStore and config.wiredPollInterval or 5,
     handleWiredChange)
 
 if config.checkOnLoad then
@@ -218,5 +217,5 @@ end
 
 checkSSIDAccess()
 
-log("已启动：连接 " .. table.concat(config.ssidPatterns, " / ") ..
+log("已启动 连接 " .. table.concat(config.ssidPatterns, " / ") ..
     " Wi-Fi 或 " .. table.concat(config.wiredPatterns, " / ") .. " 有线网段时自动打开蓝牙")

@@ -13,6 +13,9 @@
 --       这样重载配置时不会把通知中心里已有的旧通知再触发一遍。
 -- 配置见 config.lua 的 NotificationWatchConfig
 
+local Feedback = require("feedback")
+local log = Feedback.logger("NotificationWatch")
+
 local StateFile = require("state_file")
 local NC_BUNDLE_ID = "com.apple.notificationcenterui"
 local NC_APP_NAME = "Notification Center"
@@ -57,10 +60,6 @@ local pasteTimer = nil       -- 待执行的自动粘贴定时器
 
 local function cfg()
     return NotificationWatchConfig or {}
-end
-
-local function log(fmt, ...)
-    print("[NotificationWatch] " .. string.format(fmt, ...))
 end
 
 -- 读取 AX 属性，元素已销毁时返回 nil
@@ -239,19 +238,11 @@ local function pasteTarget(conf)
     return {app = app, pid = app:pid(), window = id, field = el}
 end
 
-local function showCodeAlert(text, timeout)
-    if _G.Alert and _G.Alert.show then
-        _G.Alert.show(text, { channel = "verification-code", timeout = timeout })
-    else
-        hs.alert.show(text, { atScreenEdge = 1 })
-    end
-end
-
 local function pasteAndNotify(code, conf)
     local ok, target
     if conf.autoPaste ~= false then ok, target = pcall(pasteTarget, conf) end
     local revision = hs.pasteboard.changeCount()
-    showCodeAlert("✅ " .. code, conf.alertTimeout or 3)
+    Feedback.show("✅", code, { channel = "verification-code", timeout = conf.alertTimeout or 3 })
     if not ok or not target then return end
 
     pasteTimer = async.after(conf.pasteDelay or 0.3, function()
@@ -307,7 +298,7 @@ local function saveState()
     if saved then
         stateDirty = false
     else
-        log("通知记录保存失败: %s", tostring(err))
+        log("通知记录保存失败 %s", tostring(err))
     end
 end
 
@@ -368,11 +359,11 @@ local function runCommand(reason)
     local cooldown = cfg().cooldown or 60
 
     if runningTask then
-        log("上一次任务仍在运行，跳过：%s", reason)
+        log("上一次任务仍在运行，跳过 %s", reason)
         return
     end
     if now - lastTriggerAt < cooldown then
-        log("冷却中（还剩 %.0f 秒），跳过：%s", cooldown - (now - lastTriggerAt), reason)
+        log("冷却中（还剩 %.0f 秒），跳过 %s", cooldown - (now - lastTriggerAt), reason)
         return
     end
 
@@ -383,7 +374,7 @@ local function runCommand(reason)
     end
 
     lastTriggerAt = now
-    log("触发命令：%s（%s）", command, reason)
+    log("触发命令 %s（%s）", command, reason)
     if cfg().notifyOnTrigger then
         notify("检测到签到通知", "正在执行 " .. (command:match("[^/]+$") or command))
     end
@@ -406,7 +397,7 @@ local function runCommand(reason)
         if code == 0 then
             log("命令执行完成")
         else
-            log("命令执行失败（exit %s）", tostring(code))
+            log("命令执行失败 exit=%s", tostring(code))
             notify("签到脚本失败", "exit " .. tostring(code))
         end
     end)
@@ -468,7 +459,7 @@ startObserver = function()
 
     local okNew, obs = pcall(hs.axuielement.observer.new, ncApp:pid())
     if not okNew or not obs then
-        log("创建观察者失败：%s", tostring(obs))
+        log("创建观察者失败 %s", tostring(obs))
         scheduleRestart(5)
         return
     end
@@ -494,12 +485,12 @@ startObserver = function()
     for _, name in ipairs(WATCH_NOTIFICATIONS) do
         local okAdd, err = pcall(function() return observer:addWatcher(appEl, name) end)
         if not okAdd then
-            log("注册 %s 失败：%s", name, tostring(err))
+            log("注册 %s 失败 %s", name, tostring(err))
         end
     end
 
     observer:start()
-    log("已开始监听通知，关键词：%s", table.concat(cfg().keywords or {}, "、"))
+    log("已开始监听通知，关键词 %s", table.concat(cfg().keywords or {}, "、"))
 end
 
 -- 通知中心进程退出时观察者会失效，重新启动时重建

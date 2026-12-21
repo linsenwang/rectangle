@@ -4,6 +4,8 @@
 -- 改为异步 hs.task，避免阻塞主线程
 -- ============================================
 
+local Feedback = require("feedback")
+local console = Feedback.logger("WindowContext")
 local INTERVAL = 5
 local BIN = os.getenv("HOME") .. "/.local/bin/window-ocr"
 local API = "http://127.0.0.1:16789"
@@ -31,14 +33,14 @@ local function log(msg)
         f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n")
         f:close()
     end
-    print(msg)
+    console(msg)
 end
 
 local function ensureBinary()
     if hs.fs.attributes(BIN) then
         return true
     end
-    Alert.show("WindowOCR 未找到，请先运行 window-context/start.sh", { timeout = 5 })
+    Feedback.show("❌", "未找到 WindowOCR", { detail = "请先运行 window-context/start.sh", timeout = 5 })
     return false
 end
 
@@ -87,11 +89,11 @@ local function captureAndPush()
 
     local info = frontmostWindowInfo()
     if not info then
-        log("[SKIP] No frontmost window")
+        log("跳过 没有前台窗口")
         return
     end
     if info.w < 50 or info.h < 50 then
-        log("[SKIP] Window too small: " .. info.app)
+        log("跳过 窗口过小 " .. info.app)
         return
     end
 
@@ -101,7 +103,7 @@ local function captureAndPush()
     end
     lastInfo = info
 
-    log("[OCR] " .. info.app .. " | " .. info.title)
+    log("开始识别 " .. info.app .. " " .. info.title)
 
     -- 终止上一次未完成的 OCR 任务，避免队列堆积
     if ocrTask and ocrTask:isRunning() then
@@ -110,17 +112,17 @@ local function captureAndPush()
 
     ocrTask = hs.task.new(BIN, function(exitCode, stdOut, stdErr)
         if exitCode ~= 0 then
-            log("[FAIL] OCR exit=" .. tostring(exitCode) .. " err=" .. tostring(stdErr))
+            log("识别失败 exit=" .. tostring(exitCode) .. " err=" .. tostring(stdErr))
             return
         end
         if not stdOut or stdOut == "" then
-            log("[FAIL] OCR empty output")
+            log("识别失败 返回内容为空")
             return
         end
 
         local jsonOk, data = pcall(hs.json.decode, stdOut)
         if not jsonOk or not data then
-            log("[FAIL] Bad JSON: " .. stdOut:sub(1, 100))
+            log("识别失败 返回的 JSON 无效")
             return
         end
 
@@ -136,9 +138,9 @@ local function captureAndPush()
             ["Content-Type"] = "application/json"
         }, function(code, body, headers)
             if code == 200 then
-                log("[OK] " .. info.app .. " -> engine")
+                log("已上传 " .. info.app)
             else
-                log("[FAIL] POST code=" .. tostring(code))
+                log("上传失败 code=" .. tostring(code))
             end
         end)
     end, {
@@ -183,7 +185,7 @@ if menu then
             if data and data.summary and data.summary ~= "" then
                 Alert.show(data.summary, { timeout = 4 })
             else
-                Alert.show("暂无窗口上下文", { timeout = 2 })
+                Feedback.show("❌", "暂无窗口上下文", { timeout = 2 })
             end
         end)
     end)
@@ -193,7 +195,7 @@ end
 if ensureBinary() then
     captureAndPush()
     hs.timer.doEvery(INTERVAL, captureAndPush)
-    log("[START] Window Context interval=" .. INTERVAL .. "s")
+    log("已启动 间隔 " .. INTERVAL .. " 秒")
 else
-    log("[START] Window Context failed: binary not found")
+    log("启动失败 未找到 WindowOCR")
 end

@@ -22,6 +22,9 @@
 -- 从 Dock 恢复（⌃⌥⌘ 1~9）时落到新屏幕。
 -- ============================================
 
+local Feedback = require("feedback")
+local log = Feedback.logger("WindowProfile")
+
 WindowProfile = {
     tags = {},          -- winId -> 布局属性（detectLayoutMode 的返回值，或 {type = "free"}）
     snapshots = {},     -- winId -> { screen = 屏幕 rect, frame = 窗口 rect }：上次记录的几何
@@ -203,8 +206,8 @@ function WindowProfile.resolveDockLayout(win, frame, screen)
         local target = layoutFrameFor(chosen, max, win, screen)
         if target then
             finalFrame = target
-            print(string.format("[WindowProfile] 忽略临时小尺寸 %.0fx%.0f，沿用模式「%s」",
-                frame.w, frame.h, WindowProfile.describe(chosen)))
+            log("忽略临时小尺寸 %.0fx%.0f，沿用模式「%s」",
+                frame.w, frame.h, WindowProfile.describe(chosen))
         end
     end
     WindowProfile.tags[id] = chosen
@@ -505,7 +508,7 @@ function WindowProfile.applyDocked(slot, slotIndex)
             mode = fallback
             target = layoutFrameFor(mode, targetMax, win, targetScreen) or target
             WindowProfile.dockStateDirty = true
-            print("[WindowProfile] 槽位「临时小尺寸」属性已替换为「" ..
+            log("槽位「临时小尺寸」属性已替换为「" ..
                 WindowProfile.describe(mode) .. "」")
         end
     end
@@ -567,7 +570,7 @@ function WindowProfile.reapplyAll()
     WindowProfile.pending = false
     WindowProfile.saveDockState()
     if count > 0 then
-        print(string.format("[WindowProfile] 按布局属性重排 %d 个窗口", count))
+        log("按布局属性重排 %d 个窗口", count)
     end
     return count
 end
@@ -722,7 +725,7 @@ Shortcuts.bind("free", function()
         elseif snapshot(win) then
             record(win, true)
         end
-        Alert.show("布局属性：自动识别（" .. WindowProfile.describe(WindowProfile.tags[id]) .. "）", { timeout = 1.5 })
+        Feedback.show("✅", "自动识别 " .. WindowProfile.describe(WindowProfile.tags[id]), { timeout = 1.5 })
     else
         local frame, max = meaningfulGeometry(win)
         if frame then
@@ -730,7 +733,7 @@ Shortcuts.bind("free", function()
             mode.pinned = true
             WindowProfile.tags[id] = mode
             if slot then slot.mode = mode end
-            Alert.show("布局属性：自由（按屏幕比例适配）", { timeout = 1.5 })
+            Feedback.show("✅", "自由布局 按屏幕比例适配", { timeout = 1.5 })
         end
     end
 end)
@@ -746,7 +749,7 @@ function WindowProfile.init()
 
     -- 显示器配置变化（插拔、改分辨率）→ 等系统搬完窗口，再按属性重排
     WindowProfile.screenWatcher = hs.screen.watcher.new(function()
-        print("[WindowProfile] 显示器配置变化，稍后按布局属性重排")
+        log("显示器配置变化，稍后按布局属性重排")
         WindowProfile.scheduleReapply()
     end)
     WindowProfile.screenWatcher:start()
@@ -757,7 +760,7 @@ function WindowProfile.init()
         if event == hs.caffeinate.watcher.screensDidUnlock
             or event == hs.caffeinate.watcher.screensDidWake
             or event == hs.caffeinate.watcher.sessionDidBecomeActive then
-            print("[WindowProfile] 解锁/唤醒，稍后按布局属性重排")
+            log("解锁/唤醒，稍后按布局属性重排")
             WindowProfile.scheduleReapply(1.0)
         end
     end)
@@ -793,10 +796,10 @@ function WindowProfile.init()
     WindowProfile.startupRecordTimer = async.after(2, function()
         local count = WindowProfile.recordAll()
         WindowProfile.initialRecorded = now()
-        print(string.format("[WindowProfile] 已记录 %d 个窗口的布局属性", count))
+        log("已记录 %d 个窗口的布局属性", count)
     end)
 
-    print("[WindowProfile] 布局属性管理已启动")
+    log("布局属性管理已启动")
 end
 
 WindowProfile.init()

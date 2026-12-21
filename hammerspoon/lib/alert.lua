@@ -6,7 +6,7 @@
 --   · 浅色/深色模式自动切换底色与字色，跟随系统外观实时刷新
 --   · 同一 channel 的弹窗互斥：新的顶掉旧的，不会叠成一堆
 --   · 顶部贴边的弹窗在带刘海的屏幕上自动下移，让开刘海和菜单栏那一条
--- 用法：
+-- 状态提示用 Feedback.show("✅", "已粘贴")，纯文本或自定义图标可直接调用：
 --   Alert.show("文字", { timeout = 2 })
 --   Alert.show("文字", { channel = "ocr", align = "right", timeout = 3 })
 --   Alert.show("文字", { edge = 0, timeout = 2 })   -- 需要屏幕居中时显式指定
@@ -16,6 +16,9 @@
 --   edge     贴边位置：0=居中 1=顶部（默认） 2=底部（对应 hs.alert 的 atScreenEdge；顶部会自动避开刘海）
 --   align    文字对齐：left / center / right
 --   replace  是否顶掉同通道旧弹窗，默认 true
+
+local Feedback = require("feedback")
+local log = Feedback.logger("Alert")
 
 local Alert = {}
 
@@ -138,7 +141,7 @@ function Alert.show(message, opts)
         return uuid
     end
 
-    print("[Alert] 弹窗显示失败: " .. tostring(uuid))
+    log("弹窗显示失败 " .. tostring(uuid))
     return nil
 end
 

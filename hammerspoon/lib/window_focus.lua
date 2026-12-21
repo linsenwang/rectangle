@@ -7,6 +7,8 @@
 -- 需要主窗口的调用方（自动停靠、Edge Dock 槽位）应显式传 nil。
 -- ============================================
 
+local log = require("feedback").logger("WindowFocus")
+
 local WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 local WECHAT_MAIN_TITLES = { ["WeChat"] = true, ["Weixin"] = true, ["微信"] = true }
 
@@ -104,11 +106,11 @@ function pickWeChatMainWindow(app, candidateWin)
     end
 
     if bestMain then
-        print("[WeChatHelper] 选择主窗口: title=[" .. bestMain.title .. "]")
+        log("选择主窗口 title=[" .. bestMain.title .. "]")
         return bestMain.win
     end
     if bestOther then
-        print("[WeChatHelper] 未找到主标题，选择最大可用窗口: title=[" .. bestOther.title .. "]")
+        log("未找到主标题，选择最大可用窗口 title=[" .. bestOther.title .. "]")
         return bestOther.win
     end
 
@@ -179,7 +181,7 @@ if not _G._hsWindowFocusedWindowOriginal then
 end
 local originalFocusedWindow = _G._hsWindowFocusedWindowOriginal
 
--- 焦点缓存：事件驱动失效（见 rectangle.lua 的窗口过滤器）+ 0.2s 兜底 TTL
+-- 焦点缓存：事件驱动失效（见 window_actions.lua 的窗口过滤器）+ 0.2s 兜底 TTL
 -- 相比固定短 TTL，绝大多数调用直接命中缓存，只在焦点真正变化时才做 AX 查询
 local cache = { time = 0, invalidated = true }
 

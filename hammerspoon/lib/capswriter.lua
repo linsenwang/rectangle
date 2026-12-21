@@ -4,6 +4,9 @@
 -- 直接使用 hs.socket.udp，避免 fork Python 子进程
 -- ============================================
 
+local Feedback = require("feedback")
+local log = Feedback.logger("CapsWriter")
+
 local M = {}
 local async = AutoPolicy.async
 
@@ -29,10 +32,10 @@ local clientServerHost = nil     -- 从客户端 PONG 里学到的服务端地�
 local clientServerPort = nil     -- 从客户端 PONG 里学到的服务端端口
 
 -- 显示提示（顶部贴边、右对齐；同通道新提示自动顶掉旧的，避免重叠）
-local function showAlert(message, timeout)
-    Alert.show(message, {
+local function showAlert(icon, message, timeout, detail)
+    Feedback.show(icon, message, {
         channel = "capswriter",
-        edge    = 1,
+        detail  = detail,
         align   = "right",
         timeout = timeout or M.config.alertTimeout,
     })
@@ -46,9 +49,10 @@ local function sendUDP(cmd)
         local ok, sock = pcall(hs.socket.udp.new)
         if ok and sock then
             udpClient = sock
-            print(string.format("[CapsWriter] UDP 客户端就绪 %s:%d", M.config.host, M.config.port))
+            log("UDP 客户端就绪 %s:%d", M.config.host, M.config.port)
         else
-            showAlert("❌ CapsWriter UDP 不可用", 2)
+            showAlert("❌", "录音控制不可用", 2)
+            log("UDP 客户端不可用 %s", tostring(sock))
             return false
         end
     end
@@ -57,7 +61,8 @@ local function sendUDP(cmd)
         udpClient:send(cmd, M.config.host, M.config.port)
     end)
     if not ok then
-        showAlert("❌ CapsWriter UDP 发送失败\n" .. tostring(err), 2)
+        showAlert("❌", "录音指令发送失败", 2, Feedback.preview(tostring(err), 80))
+        log("UDP 发送失败 %s", tostring(err))
         -- 连接可能已失效，下次重建
         pcall(function() udpClient:close() end)
         udpClient = nil
@@ -75,13 +80,13 @@ local function captureFocusedWindow()
 
     local win = hs.window.focusedWindow()
     if not win then
-        print("[CapsWriter] 截图跳过：没有聚焦窗口")
+        log("截图跳过 没有聚焦窗口")
         return
     end
 
     local ok, windowId = pcall(function() return win:id() end)
     if not ok or not windowId then
-        print("[CapsWriter] 截图跳过：拿不到窗口 ID")
+        log("截图跳过 拿不到窗口 ID")
         return
     end
 
@@ -101,36 +106,43 @@ local function captureFocusedWindow()
 
     async.run("/usr/sbin/screencapture", {"-x", "-o", "-l", tostring(windowId), pngPath}, function(exitCode)
         if exitCode ~= 0 then
-            print("[CapsWriter] 截图失败 | exit=" .. tostring(exitCode))
+            log("截图失败 exit=" .. tostring(exitCode))
             return
         end
 
         meta.path = pngPath
         local fh = io.open(jsonPath, "w")
         if not fh then
-            print("[CapsWriter] 截图元数据写入失败")
+            log("截图元数据写入失败")
             return
         end
         fh:write(hs.json.encode(meta))
         fh:close()
-        print("[CapsWriter] 截图完成")
+        log("截图完成")
     end, 10)
 end
 
 -- 处理 CapsWriter 状态报文
 local function handleStatus(data)
     if not data then return end
-    data = data:gsub("^%s*(.-)%s*$", "%1")
-    if data:match("^STATUS:") then
-        local statusLine = data:match("^STATUS:(.+)$")
-        if statusLine then
-            local statusType, message = statusLine:match("^([^|]+)|(.+)$")
-            if message then
-                showAlert(message)
-                print(string.format("[CapsWriter] 状态更新: %s", message))
-            end
+    local statusType, message = data:match("^%s*STATUS:([^|]+)|%s*(.-)%s*$")
+    if not message or message == "" then return end
+
+    -- 客户端已给润色和完成消息加了图标。DONE 也可能是失败，不能一律标成功。
+    local icon, text = message:match("^(%S+) (.+)$")
+    if icon ~= "✨" and icon ~= "✅" and icon ~= "❌" and icon ~= "⏳" then
+        icon, text = nil, message
+        if statusType == "PROCESSING" then
+            icon = "⏳"
+        elseif message:find("失败") or message:find("无法") or message:find("未识别") or message:find("没有采到") then
+            icon = "❌"
+        elseif message:find("停止输入") then
+            icon = "⏹"
         end
     end
+    text = text:gsub("%.%.%.$", "…")
+    showAlert(icon, text)
+    log("状态更新 %s", text)
 end
 
 -- 绑定状态端口
@@ -170,12 +182,12 @@ local function startStatusListener()
     local sock, err = bindStatusSocket()
     if sock then
         statusSocket = sock
-        print(string.format("[CapsWriter] UDP 状态监听已启动 | port=%d", M.config.statusPort))
+        log("UDP 状态监听已启动 port=%d", M.config.statusPort)
         return
     end
 
-    print(string.format("[CapsWriter] UDP 状态监听启动失败: %s | port=%d | 每 5 秒重试",
-        tostring(err), M.config.statusPort))
+    log("UDP 状态监听启动失败 %s port=%d 每 5 秒重试",
+        tostring(err), M.config.statusPort)
 
     if statusRetryTimer then return end
     statusRetryTimer = hs.timer.doEvery(5, function()
@@ -184,7 +196,7 @@ local function startStatusListener()
             statusSocket = retried
             statusRetryTimer:stop()
             statusRetryTimer = nil
-            print(string.format("[CapsWriter] UDP 状态监听已启动（重试成功）| port=%d", M.config.statusPort))
+            log("UDP 状态监听已启动（重试成功） port=%d", M.config.statusPort)
         end
     end)
 end
@@ -198,7 +210,7 @@ local function stopStatusListener()
     if statusSocket then
         pcall(function() statusSocket:close() end)
         statusSocket = nil
-        print("[CapsWriter] 状态监听已停止")
+        log("状态监听已停止")
     end
 end
 
@@ -257,7 +269,7 @@ local function killStaleClient()
         M.config.port)
     local output = hs.execute(cmd)
     if output and output:find("killed") then
-        print("[CapsWriter] 已清理失去响应的旧客户端: " .. output:gsub("%s+$", ""))
+        log("已清理失去响应的旧客户端 " .. output:gsub("%s+$", ""))
     end
 end
 
@@ -285,7 +297,7 @@ local function spawnClient()
         M.config.clientWorkDir, table.concat(closeFDs, " "),
         M.config.clientPython, M.config.clientScript, logPath)
     hs.execute(cmd)
-    print("[CapsWriter] 已拉起客户端: " .. M.config.clientScript .. " >> " .. logPath)
+    log("已启动客户端 script=%s log=%s", M.config.clientScript, logPath)
 end
 
 -- ========== 远程服务端唤起 ==========
@@ -315,12 +327,12 @@ end
 -- 唤起远程服务；启动中重复触发只会提示，不会重复 ssh
 local function wakeRemoteServer()
     if remoteStarting then
-        showAlert("⏳ 远程服务正在启动中…", 2)
+        showAlert("⏳", "远程服务启动中…", 2)
         return
     end
 
     remoteStarting = true
-    showAlert("⏳ 远程服务未就绪，正在自动唤起（约 30 秒）…", 3)
+    showAlert("⏳", "正在启动远程服务… 约 30 秒", 3)
 
     async.run("/usr/bin/ssh", {
         "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
@@ -331,18 +343,17 @@ local function wakeRemoteServer()
         local out = tostring(stdout or "")
         if exitCode == 0 and out:find("READY", 1, true) then
             remoteLastOk = os.time()
-            showAlert("✅ 远程 CapsWriter 服务已就绪", 2)
-            print("[CapsWriter] 远程服务已就绪 | host=" .. M.config.remoteHost)
+            showAlert("✅", "远程服务已就绪", 2)
+            log("远程服务已就绪 host=" .. M.config.remoteHost)
             return
         end
 
         local detail = tostring(stderr or "")
         if detail:gsub("%s+", "") == "" then detail = out end
         detail = detail:gsub("%s+$", "")
-        if #detail > 200 then detail = detail:sub(-200) end
-        showAlert("❌ 远程服务启动失败\n" .. detail, 4)
-        print(string.format("[CapsWriter] 远程服务启动失败 | exit=%s | %s",
-            tostring(exitCode), detail))
+        showAlert("❌", "远程服务启动失败", 4, Feedback.preview(detail, 100))
+        log("远程服务启动失败 exit=%s %s",
+            tostring(exitCode), detail)
     end, M.config.remoteTimeout + 20)
 end
 
@@ -359,7 +370,7 @@ local function checkRemoteServer(callback)
     local port = clientServerPort or M.config.remotePort
 
     async.run("/usr/bin/nc", {"-z", "-G", "2", tostring(host), tostring(port)}, function(code)
-        if code ~= 0 then print("[CapsWriter] 远程端口不可达") end
+        if code ~= 0 then log("远程端口不可达") end
         callback(code == 0)
     end, 3)
 end
@@ -430,7 +441,7 @@ local function ensureClientRunning(onResult)
         clientStarting = true
 
         -- 先清掉占着端口但不回 PING 的僵尸进程，否则新客户端绑不上 6018
-        showAlert("⏳ CapsWriter 未运行或未响应，正在后台启动…", 2)
+        showAlert("⏳", "正在启动录音客户端…", 2)
         killStaleClient()
         spawnClient()
 
@@ -441,16 +452,16 @@ local function ensureClientRunning(onResult)
                     startPoller:stop()
                     startPoller = nil
                     clientStarting = false
-                    showAlert("✅ CapsWriter 已就绪，可以说话了", 2)
-                    print("[CapsWriter] 客户端已就绪")
+                    showAlert("✅", "可以说话了", 2)
+                    log("客户端已就绪")
                     -- 冷启动时也要等客户端 PONG 回来拿到真实地址后再探测远端
                     ensureRemoteServer()
                 elseif os.time() > deadline then
                     startPoller:stop()
                     startPoller = nil
                     clientStarting = false
-                    showAlert("❌ CapsWriter 启动失败，请查看客户端日志", 3)
-                    print("[CapsWriter] 客户端启动超时")
+                    showAlert("❌", "录音客户端启动超时", 3, "请查看客户端日志")
+                    log("客户端启动超时")
                 end
             end)
         end)
@@ -471,15 +482,15 @@ local function startRecording(source)
         if mySeq ~= pressSeq then return end      -- 检查期间已松手，丢弃这次
         if not ready then
             if not starting then
-                showAlert("❌ CapsWriter 未运行（自动启动已关闭）", 2)
+                showAlert("❌", "录音客户端未运行", 2, "自动启动已关闭")
             end
             return
         end
         -- 先开始本地录音；网络探测或远端唤醒不能挡住本次采集。
         if not sendUDP("START") then return end
         isRecording = true
-        showAlert("🎙️ 录音开始")
-        print(string.format("[CapsWriter] 录音开始 | source=%s", source))
+        showAlert("🎙️", "录音开始")
+        log("录音开始 source=%s", source)
         captureFocusedWindow()
         ensureRemoteServer()
     end)
@@ -489,10 +500,11 @@ end
 local function stopRecording(source)
     pressSeq = pressSeq + 1                       -- 作废尚未完成的 START
     if isRecording then
-        sendUDP("STOP")
+        local sent = sendUDP("STOP")
         isRecording = false
-        showAlert("🛑 录音结束")
-        print(string.format("[CapsWriter] 录音结束 | source=%s", source))
+        if not sent then return end  -- 保留发送失败提示
+        showAlert("🛑", "录音结束")
+        log("录音结束 source=%s", source)
     end
 end
 
@@ -535,12 +547,12 @@ function M.start()
 
     if M.config.mouseEnabled and M.mouseTap and not M.mouseTap:isEnabled() then
         M.mouseTap:start()
-        table.insert(started, "鼠标 Button " .. M.config.triggerButton)
+        table.insert(started, "鼠标侧键 " .. M.config.triggerButton)
     end
 
     if M.keyBinding and M.config.keyEnabled then
         M.keyBinding:enable()
-        table.insert(started, "键盘 " .. table.concat(M.config.keyMods, "+") .. "+" .. M.config.keyTrigger)
+        table.insert(started, dictate.label)
     end
 
     -- 启动 UDP 状态监听
@@ -556,7 +568,7 @@ function M.start()
     end)
 
     if #started > 0 then
-        showAlert("🎙️ CapsWriter 监听已启动 | " .. table.concat(started, ", "), 2)
+        showAlert("🎙️", "录音监听已启动 " .. table.concat(started, " "), 2)
     end
 end
 
@@ -577,7 +589,7 @@ function M.stop()
         pcall(function() udpClient:close() end)
         udpClient = nil
     end
-    showAlert("🎙️ CapsWriter 监听已停止", 2)
+    showAlert("🛑", "录音监听已停止", 2)
 end
 
 function M.isRunning()
@@ -601,15 +613,14 @@ _G.CapsWriterWakeServer = wakeRemoteServer
 
 -- 启用 AppleScript 支持，允许外部程序（如手柄映射工具）调用 Hammerspoon
 local appleScriptResult = hs.allowAppleScript(true)
-print("[CapsWriter] hs.allowAppleScript(true) result: " .. tostring(appleScriptResult))
+log("AppleScript enabled=%s", tostring(appleScriptResult))
 
 -- 自动启动
 M.start()
 
-print(string.format("[CapsWriter] 已加载 | host=%s:%d | button=%d | mouse=%s | key=%s+%s | suppress=%s",
+log("已加载 host=%s:%d button=%d mouse=%s suppress=%s 快捷键 %s",
     M.config.host, M.config.port, M.config.triggerButton,
     tostring(M.config.mouseEnabled),
-    table.concat(M.config.keyMods, "+"), M.config.keyTrigger,
-    tostring(M.config.suppress)))
+    tostring(M.config.suppress), dictate.label)
 
 return M

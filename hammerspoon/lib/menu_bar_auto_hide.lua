@@ -1,12 +1,10 @@
 -- 外接屏只在全屏时隐藏菜单栏，内置屏始终自动隐藏。
 -- System Events 在 Hammerspoon 已有的自动化权限下即时应用设置。
+local log = require("feedback").logger("MenuBarAutoHide")
+
 MenuBarAutoHide = MenuBarAutoHide or {}
 local async = AutoPolicy.async
 local permissionWarned = false
-
-local function log(msg)
-    print("[MenuBarAutoHide] " .. msg)
-end
 
 -- 启动或唤醒时可能还没枚举到任何显示器，此时不写偏好。
 local function screenMode()
@@ -29,7 +27,7 @@ local function setAutoHide(hide)
         tostring(hide)))
     if ok then return true end
 
-    log("AppleScript 设置失败：" .. hs.inspect(err))
+    log("AppleScript 设置失败 " .. hs.inspect(err))
     local _, saved = hs.execute(
         "defaults write .GlobalPreferences _HIHideMenuBar -bool " .. tostring(hide))
     if not permissionWarned then
@@ -78,7 +76,7 @@ local function apply(self, reason, attempt)
 
             local delay = VERIFY_DELAYS[(attempt or 0) + 1]
             if not delay then
-                log(reason .. "：菜单栏设置仍未生效，停止重试")
+                log(reason .. " 菜单栏设置仍未生效，停止重试")
                 return
             end
             local changed = false
@@ -90,7 +88,7 @@ local function apply(self, reason, attempt)
             end
             if changeHide and setAutoHide(hide) then
                 changed = true
-                log(reason .. "：菜单栏改为 " .. (hide and "Always" or "In Full Screen Only"))
+                log(reason .. " 菜单栏改为 " .. (hide and "Always" or "In Full Screen Only"))
                 if ScreenFrame and ScreenFrame.menuBarChanged then
                     ScreenFrame.menuBarChanged()
                 elseif WindowProfile and WindowProfile.initialRecorded then

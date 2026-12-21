@@ -1,5 +1,7 @@
 -- 用当前 Hammerspoon 的 Lua 解析配置，只编译，不执行。
 local M = {}
+local Feedback = require("feedback")
+local log = Feedback.logger("Preflight")
 
 function M.check()
     local errors, files = {}, {"init.lua"}
@@ -40,12 +42,13 @@ function M.report(problems, title)
     end
 
     local detail = table.concat(shown, "\n") .. extra
-    print("[Preflight] 配置有问题：\n" .. table.concat(problems, "\n"))
+    log("配置检查失败 %d 项\n%s", #problems, table.concat(problems, "\n"))
+    local message = title or "配置检查失败"
 
     if hs.dialog and hs.dialog.blockAlert then
-        hs.dialog.blockAlert(title or "Hammerspoon 配置有问题", detail, "知道了")
+        hs.dialog.blockAlert(Feedback.text("❌", message), detail, "知道了")
     else
-        hs.alert.show("配置有问题：" .. problems[1], 10)
+        Feedback.show("❌", message, { detail = problems[1], timeout = 10 })
     end
 end
 

@@ -1,5 +1,7 @@
 -- 窗口边距、无动画调整与还原记录。配置项见 config.lua。
 
+local log = require("feedback").logger("WindowGeometry")
+
 -- 获取屏幕标识（名称或ID）
 function getScreenIdentifier(screen)
     if not screen then return nil end
@@ -121,11 +123,11 @@ function setWinFrame(win, rect, userAction)
     if ax then
         local restored, problem = pcall(function() ax.AXEnhancedUserInterface = true end)
         if not restored then
-            print("[setWinFrame] 恢复 AXEnhancedUserInterface 失败: " .. tostring(problem))
+            log("恢复 AXEnhancedUserInterface 失败 " .. tostring(problem))
         end
     end
     if not ok then
-        print("[setWinFrame] 设置窗口 frame 失败: " .. tostring(err))
+        log("设置窗口 frame 失败 " .. tostring(err))
         return false
     end
     if WindowProfile and WindowProfile.touch then
@@ -213,7 +215,7 @@ function cleanupWindowState()
             if validIds[id] then after = after + 1 else tbl[id] = nil end
         end
         if before ~= after then
-            print(string.format("[Config] 清理 %s: %d -> %d", name, before, after))
+            log("清理 %s %d → %d", name, before, after)
         end
     end
 

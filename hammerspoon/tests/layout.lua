@@ -53,23 +53,23 @@ package.loaded.state_file = {
         return true
     end,
 }
-require("window_utils")
-require("layout")
+require("window_geometry")
+require("workspace_layout")
 require("display_layout")
 assert(screenReads == 0 and windowReads == 0)
-assert(not LayoutManager.save("a/b") and not LayoutManager.save("  "))
-assert(LayoutManager.save("办公"))
+assert(not WorkspaceLayout.save("a/b") and not WorkspaceLayout.save("  "))
+assert(WorkspaceLayout.save("办公"))
 local saved = files["/mock/layout_办公.json"]
 assert(#saved == 3 and saved[1].winId == 1 and saved[3].winId == 4)
 writeError = true
-assert(not LayoutManager.save("办公") and LayoutManager.savedLayouts["办公"] == saved)
+assert(not WorkspaceLayout.save("办公") and WorkspaceLayout.savedLayouts["办公"] == saved)
 writeError = false
 
 -- 交换枚举顺序并改变屏幕原点与尺寸，同标题窗口仍各自恢复一次。
 windows = {docked, b, a, other}
 primary.bounds = rect(50, 20, 2000, 1600)
-LayoutManager.savedLayouts = {}
-assert(LayoutManager.restore("办公"))
+WorkspaceLayout.savedLayouts = {}
+assert(WorkspaceLayout.restore("办公"))
 assert(a.bounds.x == 250 and b.bounds.x == 850 and b.bounds.y == 40 and b.bounds.w == 600)
 assert(a.writes == 1 and b.writes == 1 and docked.writes == 0)
 assert(screenReads == 1 and windowReads == 3)
@@ -82,7 +82,7 @@ files["/mock/layout_old.json"] = {
     {app="编辑器", title="找不到", x=40, y=0, w=250, h=100},
     false, {app="浏览器"},
 }
-assert(LayoutManager.restore("old"))
+assert(WorkspaceLayout.restore("old"))
 assert(b.bounds.x == 10 and a.bounds.x == 20 and other.writes == 1 and docked.writes == 0)
 
 keys.saveDisplay()
