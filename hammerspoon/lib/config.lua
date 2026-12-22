@@ -53,6 +53,28 @@ CapsWriterConfig = {
     remoteTimeout = 120,                       -- 等待远程端口就绪的最长秒数
 }
 
+-- 外置盘自动同步。用卷 UUID 识别，不依赖卷名和挂载路径。
+-- 普通目录用 rsync，targets 可追加多块盘，各自增量复制，不删除目标多余文件。
+-- 听写专用任务支持 rsync 或 move。move 仅允许一个目标，校验成功才释放旧媒体。
+local colorful = "EA2F1AAA-9434-4296-BBB7-CEA8B3B9F80D"
+ExternalSyncConfig = {
+    enabled = true,
+    intervalSeconds = 3600,  -- 接入、加载配置时执行，持续连接时每小时再检查
+    jobs = {
+        {
+            name = "听写归档", kind = "capswriter", mode = "move", keepHours = 24,
+            targets = { { uuid = colorful, folder = "CapsWriter/Recordings" } },
+        },
+        {
+            name = "课程资料", source = home .. "/xmu_lnt", mode = "rsync",
+            targets = {
+                { uuid = colorful, folder = "xmu_lnt" },
+                -- { uuid = "另一块盘的卷 UUID", folder = "备份/xmu_lnt" },
+            },
+        },
+    },
+}
+
 -- ============================================
 -- 修饰键配置
 -- ============================================

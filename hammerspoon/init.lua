@@ -63,6 +63,7 @@ loadModule("menu_bar_auto_hide")                    -- 菜单栏自动隐藏：�
 loadModule("night_shift")                           -- Night Shift：外接屏 + 合盖时打开，用内置屏时关闭
 loadModule("window_profile")                        -- 窗口布局属性：屏幕变化后按属性重排
 loadModule("capswriter")                            -- CapsWriter 录音控制（键盘、鼠标侧键和手柄）
+loadModule("external_sync")                         -- 指定外置卷接入后备份资料、归档听写
 loadModule("notification_watch")                    -- 通知监听：签到通知自动执行脚本 / 信息验证码自动复制并粘贴
 loadModule("bluetooth_auto_on", "wifi_bluetooth")   -- 连上指定 Wi-Fi 或有线网络时打开蓝牙
 loadModule("iloud_reconnect", "iloud_fix")          -- iLoud 首次连接音量过小时自动断开重连

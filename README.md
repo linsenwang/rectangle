@@ -404,6 +404,26 @@ A: 确保 Hammerspoon 有屏幕录制权限（系统设置 → 隐私与安全 �
 - [Rectangle](https://rectangleapp.com/) - 灵感来源
 - [Hammerspoon](https://www.hammerspoon.org/) - 强大的 macOS 自动化工具
 
+## Hammerspoon 外置盘同步
+
+`hammerspoon/lib/config.lua` 的 `ExternalSyncConfig.jobs` 配置每个源目录。载入配置、卷挂载或改名后三秒检查，持续连接时默认每小时运行。只匹配已挂载、可写的外置卷。用 `diskutil info "/Volumes/卷名"` 查询 Volume UUID。换名后仍能匹配，同名的其他盘不会触发。
+
+普通文件夹用 `mode = "rsync"`，一个源可以在 `targets` 中列出多块盘。每个目标使用独立、专用的卷内相对路径，接入哪块就复制到哪块。示例中的 UUID 需要替换。
+
+```lua
+{
+    name = "课程资料", source = home .. "/xmu_lnt", mode = "rsync",
+    targets = {
+        { uuid = "第一块盘的卷 UUID", folder = "xmu_lnt" },
+        { uuid = "第二块盘的卷 UUID", folder = "备份/xmu_lnt" },
+    },
+}
+```
+
+- 通过配置的 Python 和 `/opt/homebrew/bin/rsync` 做单向校验复制，不删除目标多余文件。更新前将被替换的版本放入卷根目录的 `.sync-history/目标目录/时间与随机编号/`。保留符号链接，链接指向的其他目录不会被复制。课程媒体库需另行备份。
+- `kind = "capswriter"` 使用听写项目内的 `archive_recordings.py`，需启用本机长期保存。可用 `rsync` 仅复制，或用单目标 `move` 先校验再释放满 `keepHours` 的录音和截图。点击历史仍能查看保留的文字。
+- 修改配置后重载，或在 Hammerspoon 控制台执行 `require("external_sync").run()`。用 `hs.inspect(require("external_sync").last)` 查看本次加载后各个目标的最近结果。传输期间请勿拔盘。历史版本不会自动删除，需留意剩余空间。
+
 ## Hammerspoon 检查与测试
 
 在 Hammerspoon 控制台执行 `ReloadChecked()` 可用当前 Lua 版本预检并重载配置。检测出语法错误时保留当前配置。
