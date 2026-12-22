@@ -46,8 +46,19 @@ ocr.trigger()
 finish(1, "", "连接失败\n请重试")
 assert(shown == "❌ 识别失败\n连接失败 请重试")
 
-local status, failStop
-CapsWriterConfig = {host="localhost", port=1, statusPort=2, alertTimeout=0.8, triggerButton=4}
+local status, failStop, down, up, fire
+local now, sent = 0, {}
+hs.timer.absoluteTime = function() return now end
+hs.timer.doAfter = function(_, fn)
+    fire = fn
+    return {stop = function() fire = nil end}
+end
+Shortcuts.bind = function(id, press, release)
+    assert(id == "dictate")
+    down, up = press, release
+    return {enable=nop, disable=nop}
+end
+CapsWriterConfig = {host="localhost", port=1, statusPort=2, alertTimeout=0.8, triggerButton=4, keyEnabled=true}
 hs.socket = {udp = {
     server = function(port, callback)
         status = callback
@@ -55,12 +66,24 @@ hs.socket = {udp = {
     end,
     new = function(cb)
         return {
-            send = function(_, cmd) if cmd == "STOP" and failStop then error("mock") end end,
+            send = function(_, cmd)
+                if cmd == "STOP" and failStop then error("mock") end
+                if cmd ~= "PING" then sent[#sent + 1] = cmd end
+            end,
             receive = function() cb("PONG") end, close = nop,
         }
     end,
 }}
 require("capswriter")
+down()
+now = 100000000
+up()
+assert(not fire and table.concat(sent, ",") == "ORGANIZE")
+down()
+now = 400000000
+fire()
+up()
+assert(table.concat(sent, ",") == "ORGANIZE,START,STOP")
 status("STATUS:PROCESSING|✨ 润色中...")
 assert(shown == "✨ 润色中…" and opts.channel == "capswriter" and opts.timeout == 0.8)
 status("STATUS:DONE|✅ 完成")

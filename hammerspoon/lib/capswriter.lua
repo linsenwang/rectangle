@@ -534,10 +534,37 @@ end)
 
 -- ========== 键盘监听器 ==========
 
+-- 只在长按成立后启动麦克风和截屏。短按不会生成空录音或覆盖旧截图。
+local holdTimer, keyDownAt
+local tapSeconds = M.config.tapSeconds or 0.20
 M.keyBinding = M.config.keyEnabled and Shortcuts.bind("dictate", function()
-    startRecording("keyboard")
+    if keyDownAt or isRecording then return end
+    keyDownAt = hs.timer.absoluteTime()
+    holdTimer = hs.timer.doAfter(tapSeconds, function()
+        holdTimer = nil
+        if keyDownAt then startRecording("keyboard") end
+    end)
 end, function()
-    stopRecording("keyboard")
+    if not keyDownAt then return end
+    local elapsed = (hs.timer.absoluteTime() - keyDownAt) / 1e9
+    keyDownAt = nil
+    if not holdTimer then
+        stopRecording("keyboard")
+        return
+    end
+    holdTimer:stop()
+    holdTimer = nil
+    if isRecording or elapsed >= tapSeconds then return end
+    pressSeq = pressSeq + 1
+    local seq = pressSeq
+    ensureClientRunning(function(ready, starting)
+        if seq ~= pressSeq or isRecording or keyDownAt then return end
+        if ready then
+            sendUDP("ORGANIZE")
+        elseif not starting then
+            showAlert("❌", "录音客户端未运行", 2)
+        end
+    end)
 end)
 
 -- ========== 公共接口 ==========
@@ -573,6 +600,8 @@ function M.start()
 end
 
 function M.stop()
+    if holdTimer then holdTimer:stop() end
+    holdTimer, keyDownAt = nil, nil
     if M.mouseTap and M.mouseTap:isEnabled() then
         M.mouseTap:stop()
     end
