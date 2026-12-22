@@ -141,7 +141,8 @@ local function handleStatus(data)
         end
     end
     text = text:gsub("%.%.%.$", "…")
-    showAlert(icon, text)
+    local duration = statusType == "DRAFT" and 38 or statusType == "DRAFT_DONE" and 2.5 or nil
+    showAlert(icon, text, duration)
     log("状态更新 %s", text)
 end
 
@@ -489,7 +490,7 @@ local function startRecording(source)
         -- 先开始本地录音；网络探测或远端唤醒不能挡住本次采集。
         if not sendUDP("START") then return end
         isRecording = true
-        showAlert("🎙️", "录音开始")
+        if source == "mouse" then showAlert("🎙️", "录音开始") end
         log("录音开始 source=%s", source)
         captureFocusedWindow()
         ensureRemoteServer()
@@ -532,40 +533,95 @@ M.mouseTap = hs.eventtap.new({
     return false
 end)
 
--- ========== 键盘监听器 ==========
+-- ========== 键盘和手柄共用同一套短按、长按判断 ==========
 
--- 只在长按成立后启动麦克风和截屏。短按不会生成空录音或覆盖旧截图。
-local holdTimer, keyDownAt
-local tapSeconds = M.config.tapSeconds or 0.20
-M.keyBinding = M.config.keyEnabled and Shortcuts.bind("dictate", function()
-    if keyDownAt or isRecording then return end
-    keyDownAt = hs.timer.absoluteTime()
-    holdTimer = hs.timer.doAfter(tapSeconds, function()
-        holdTimer = nil
-        if keyDownAt then startRecording("keyboard") end
+local gesture
+local tapSeconds = M.config.tapSeconds or 1.0
+
+function M.isCapturing()
+    return gesture ~= nil or isRecording
+end
+
+-- 强制重载时，Lua 中的松键回调会消失，而 Python 仍在录音。
+-- 退出时尽力收尾，下一次加载再补发一次，避免 socket 先于异步发送被回收。
+local pendingStop = "capswriter.interruptedCommand"
+local previousShutdown = hs.shutdownCallback
+hs.shutdownCallback = function()
+    if M.isCapturing() then
+        local cmd = isRecording and "STOP" or "UNPRIME"
+        hs.settings.set(pendingStop, cmd)
+        sendUDP(cmd)
+    end
+    if type(previousShutdown) == "function" then previousShutdown() end
+end
+local interrupted = hs.settings.get(pendingStop)
+if interrupted == "STOP" or interrupted == "UNPRIME" then
+    sendUDP(interrupted)
+    hs.settings.clear(pendingStop)
+end
+
+local function pressDictate(source)
+    if gesture or isRecording then return end
+    local key = {source=source, at=hs.timer.absoluteTime()}
+    gesture = key
+    -- 按下立即采集。短按撤销本次缓冲，长按才写盘、截图和上传。
+    key.primed = sendUDP("PRIME")
+    if key.primed then showAlert("🎙️", "正在录音…", tapSeconds + 0.8) end
+    key.hold = hs.timer.doAfter(tapSeconds, function()
+        if gesture ~= key then return end
+        key.long = true
+        startRecording(source)
     end)
-end, function()
-    if not keyDownAt then return end
-    local elapsed = (hs.timer.absoluteTime() - keyDownAt) / 1e9
-    keyDownAt = nil
-    if not holdTimer then
-        stopRecording("keyboard")
+end
+
+local function releaseDictate(source, cancelled)
+    local key = gesture
+    if not key or key.source ~= source then return end
+    gesture = nil
+    key.hold:stop()
+    local elapsed = (hs.timer.absoluteTime() - key.at) / 1e9
+    log("%s 按键 %.3f 秒 %s", source, elapsed,
+        cancelled and "中断" or key.long and "听写" or "短按")
+    if key.primed and not isRecording then sendUDP("UNPRIME") end
+    if key.long then
+        stopRecording(source)
         return
     end
-    holdTimer:stop()
-    holdTimer = nil
-    if isRecording or elapsed >= tapSeconds then return end
+    if cancelled then
+        showAlert("⏹", "已取消录音")
+        return
+    end
+    if isRecording then return end
+    if elapsed >= tapSeconds then
+        showAlert("⏳", "请按住至录音就绪", 2)
+        return
+    end
+    showAlert("⏳", "正在获取整理稿…", 2)
     pressSeq = pressSeq + 1
     local seq = pressSeq
     ensureClientRunning(function(ready, starting)
-        if seq ~= pressSeq or isRecording or keyDownAt then return end
+        if seq ~= pressSeq or isRecording or gesture then return end
         if ready then
             sendUDP("ORGANIZE")
         elseif not starting then
             showAlert("❌", "录音客户端未运行", 2)
         end
     end)
+end
+
+M.keyBinding = M.config.keyEnabled and Shortcuts.bind("dictate", function()
+    pressDictate("keyboard")
+end, function()
+    releaseDictate("keyboard")
 end)
+
+-- 历史界面与录音操作统一由 Raycast 扩展维护。
+function M.openHistory()
+    if not hs.urlevent.openURL("raycast://extensions/linsenwang/capswriter-history/history") then
+        showAlert("❌", "无法打开 Raycast 听写历史", 2)
+    end
+end
+M.historyBinding = Shortcuts.bind("dictationHistory", M.openHistory)
 
 -- ========== 公共接口 ==========
 
@@ -600,8 +656,7 @@ function M.start()
 end
 
 function M.stop()
-    if holdTimer then holdTimer:stop() end
-    holdTimer, keyDownAt = nil, nil
+    if gesture then releaseDictate(gesture.source, true) end
     if M.mouseTap and M.mouseTap:isEnabled() then
         M.mouseTap:stop()
     end
@@ -631,10 +686,14 @@ end
 -- 供手柄映射工具通过 AppleScript 调用：
 -- osascript -e 'tell application "Hammerspoon" to execute lua code "CapsWriterGamepadStart()"'
 _G.CapsWriterGamepadStart = function()
-    startRecording("gamepad")
+    pressDictate("gamepad")
 end
 _G.CapsWriterGamepadStop = function()
-    stopRecording("gamepad")
+    releaseDictate("gamepad")
+end
+-- 切层或断连只收尾，不能把自动释放当成用户短按。
+_G.CapsWriterGamepadCancel = function()
+    releaseDictate("gamepad", true)
 end
 
 -- 外部唤起远程服务端（也可手动在 Hammerspoon 控制台调用）

@@ -88,6 +88,7 @@ group("输入与剪贴板")
 define("paste", command, "p", "逐张粘贴图片（再按取消）")
 define("ocr", {"shift", "cmd"}, "3", "截图识别为 Markdown")
 define("dictate", {"shift"}, "right", "CapsWriter 按住听写，短按整理上一条")
+define("dictationHistory", command, "h", "Raycast 听写历史")
 define("lock", KeyboardLockConfig.toggleMods, KeyboardLockConfig.toggleKey, "锁定或解锁键盘")
 
 group("其他")

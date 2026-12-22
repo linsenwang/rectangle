@@ -119,6 +119,11 @@ _G.ReloadChecked = function()
         Preflight.report(errors)
         return
     end
+    local writer = package.loaded.capswriter
+    if writer and writer.isCapturing() then
+        log("正在听写，已跳过配置重载")
+        return false
+    end
     hs.reload()
 end
 

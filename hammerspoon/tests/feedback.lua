@@ -49,11 +49,13 @@ assert(shown == "❌ 识别失败\n连接失败 请重试")
 local status, failStop, down, up, fire
 local now, sent = 0, {}
 hs.timer.absoluteTime = function() return now end
-hs.timer.doAfter = function(_, fn)
+hs.timer.doAfter = function(delay, fn)
+    assert(delay == 1.0)
     fire = fn
     return {stop = function() fire = nil end}
 end
 Shortcuts.bind = function(id, press, release)
+    if id == "dictationHistory" then return press end
     assert(id == "dictate")
     down, up = press, release
     return {enable=nop, disable=nop}
@@ -74,16 +76,39 @@ hs.socket = {udp = {
         }
     end,
 }}
-require("capswriter")
+local opened
+local settings, chained = {}, false
+hs.settings = {
+    get = function(k) return settings[k] end,
+    set = function(k,v) settings[k] = v end,
+    clear = function(k) settings[k] = nil end,
+}
+hs.shutdownCallback = function() chained = true end
+hs.urlevent = {openURL = function(url) opened = url return true end}
+local writer = require("capswriter")
+writer.historyBinding()
+assert(opened == "raycast://extensions/linsenwang/capswriter-history/history" and #sent == 0)
 down()
+assert(shown == "🎙️ 正在录音…" and sent[1] == "PRIME")
 now = 100000000
 up()
-assert(not fire and table.concat(sent, ",") == "ORGANIZE")
+assert(not fire and table.concat(sent, ",") == "PRIME,UNPRIME,ORGANIZE")
+sent = {}
 down()
-now = 400000000
+now = 850000000
+up()
+assert(table.concat(sent, ",") == "PRIME,UNPRIME,ORGANIZE")
+assert(shown == "⏳ 正在获取整理稿…")
+status("STATUS:DRAFT|⏳ 正在生成整理稿…")
+assert(shown == "⏳ 正在生成整理稿…" and opts.timeout >= 35)
+status("STATUS:DRAFT_DONE|✅ 已追加整理稿")
+assert(shown == "✅ 已追加整理稿" and opts.timeout >= 2)
+sent = {}
+down()
+now = 2000000000
 fire()
 up()
-assert(table.concat(sent, ",") == "ORGANIZE,START,STOP")
+assert(table.concat(sent, ",") == "PRIME,START,STOP")
 status("STATUS:PROCESSING|✨ 润色中...")
 assert(shown == "✨ 润色中…" and opts.channel == "capswriter" and opts.timeout == 0.8)
 status("STATUS:DONE|✅ 完成")
@@ -91,11 +116,34 @@ assert(shown == "✅ 完成" and output[#output] == "[CapsWriter] 状态更新 �
 status("STATUS:DONE|识别失败")
 assert(shown == "❌ 识别失败")
 CapsWriterGamepadStart()
-assert(shown == "🎙️ 录音开始")
+assert(shown == "🎙️ 正在录音…" and sent[#sent] == "PRIME")
+now = now + 800000000
+CapsWriterGamepadStop()
+assert(sent[#sent] == "ORGANIZE")
+CapsWriterGamepadStart()
+CapsWriterGamepadCancel()
+assert(sent[#sent] == "UNPRIME")
+CapsWriterGamepadStart()
+fire()
+assert(shown == "🎙️ 正在录音…")
 CapsWriterGamepadStop()
 assert(shown == "🛑 录音结束")
 CapsWriterGamepadStart()
+fire()
 failStop = true
 CapsWriterGamepadStop()
 assert(shown:find("^❌ 录音指令发送失败"))
+failStop = false
+assert(not writer.isCapturing())
+down()
+assert(writer.isCapturing())
+hs.shutdownCallback()
+assert(chained and sent[#sent] == "UNPRIME" and settings["capswriter.interruptedCommand"] == "UNPRIME")
+fire()
+hs.shutdownCallback()
+assert(sent[#sent] == "STOP" and settings["capswriter.interruptedCommand"] == "STOP")
+package.loaded.capswriter = nil
+local count = #sent
+writer = require("capswriter")
+assert(not writer.isCapturing() and #sent == count + 1 and sent[#sent] == "STOP" and not next(settings))
 originalPrint("feedback OK")
