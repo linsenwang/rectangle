@@ -1,0 +1,263 @@
+package.path = "./lib/?.lua;" .. package.path
+hs = {window={}}
+dofile("lib/config.lua")
+local r = require("gesture_recognizer")
+local tap = require("trackpad_gestures").new(GestureConfig)
+local function check(expected, ...)
+    local coords, points = {...}, {}
+    for i=1,#coords,2 do
+        points[#points+1] = {x=coords[i]+240, y=coords[i+1]-74}
+    end
+    local actual = r.recognize(points, GestureConfig.minSize)
+    assert(actual == expected, table.concat(coords,",").." got "..tostring(actual))
+end
+
+check("close", 100,0, 77,1, 0,3, 10,2, 90,0)
+check("close", 100,0, 0,1, 35,2)
+check("cmdClick", 0,0, 12,100, 30,2)
+check("cmdClick", 80,0, 40,100, 0,0)
+check("switch", 0,100, 8,0, 19,100)
+check("d", 0,0, 0,100, 28,96, 48,55, 40,14, 0,0)
+check("d", 0,0, 0,100, 70,90, 100,50, 70,10, 0,0)
+check("z", 0,0, 90,4, 0,50, 100,50)
+check(nil, 0,0, 0,0)
+check(nil, 10,0, 0,0, 10,1)
+check(nil, 100,0, 0,0)
+check(nil, 0,0, 100,100)
+check(nil, 0,0, 100,0, 100,100)
+check(nil, 0,0, 0,100, 0,200)
+
+local function finger(id, phase, dx, device)
+    return {identity=id, type="indirect", device=device or "a", phase=phase,
+        touching=phase~="ended" and phase~="cancelled",
+        normalizedPosition={x=0.2*id+(dx or 0),y=0.5}}
+end
+local function frame(phase,n)
+    local touches={}
+    for i=1,n or 3 do touches[i]=finger(i,phase) end
+    return touches
+end
+local function start()
+    tap.reset()
+    assert(not tap.update(frame("began"),0))
+end
+local function finish(at)
+    return tap.update(frame("ended"),at or 0.15)
+end
+
+start()
+assert(finish())
+assert(not finish())
+tap.reset()
+assert(not tap.update(frame("began",1),0))
+assert(not tap.update({finger(1,"stationary"),finger(2,"began"),finger(3,"began")},0.04))
+assert(not tap.update({},0.06))
+assert(not tap.update({finger(1,"ended"),finger(2,"moved",0.01),finger(3,"ended")},0.10))
+assert(tap.update({finger(2,"ended")},0.12))
+start()
+assert(not finish(0.4))
+start()
+tap.cancel()
+assert(not finish())
+start()
+tap.update({finger(2,"moved",0.07)},0.09)
+assert(not finish(), "拖移中途返回原位")
+start()
+assert(not tap.update(frame("ended"),0.1,true))
+start()
+tap.update({finger(4,"began")},0.02)
+assert(not finish())
+start()
+tap.update({finger(1,"cancelled")},0.1)
+assert(not finish())
+start()
+tap.update({finger(1,"stationary",0,"b")},0.1)
+assert(not finish())
+tap.reset()
+tap.update(frame("began",2),0)
+tap.update({finger(3,"began")},0.13)
+assert(not finish())
+
+-- 通过替身验证事件分发，测试不会真的发送快捷键。
+local callback, sync, btt
+local listener = {}
+function listener:start() self.active=true return self end
+function listener:stop() self.active=false end
+function listener:isEnabled() return self.active end
+local T = setmetatable({}, {__index=function(_,k) return k end})
+local E = {types=T,properties=T}
+local function mouse(kind, button, x, tag)
+    return {
+        getType=function() return kind end,
+        getProperty=function(_,k) if k==T.mouseEventButtonNumber then return button end return tag end,
+        setProperty=function(self,_,v) tag=v return self end,
+        copy=function(self) local c=mouse(kind,button,x,tag) c.timestamp=self.timestamp return c end,
+        getFlags=function() return {} end,
+        location=function() return {x=x,y=0} end,
+        timestamp=function() return 1e9 end,
+    }
+end
+E.newKeyEvent=function(mods,key,on) return {mods=mods,key=key,on=on} end
+hs.eventtap={event=E,new=function(_,fn) callback=fn return listener end}
+hs.timer={
+    doAfter=function() return {stop=function() end} end,
+    doEvery=function(_,fn) sync=fn end,
+}
+hs.application={applicationsForBundleID=function() return btt and {1} or {} end}
+GestureConfig.showTrail=false
+btt=true
+require("input_gestures")
+assert(not listener.active)
+btt=false
+sync()
+assert(listener.active)
+btt=true
+assert(not callback(mouse(T.rightMouseDown,1,0)))
+sync()
+assert(not listener.active)
+btt=false
+sync()
+assert(listener.active)
+assert(not callback(mouse(T.otherMouseDown,4,0)))
+assert(not callback(mouse(T.otherMouseDown,3,0)))
+GestureConfig.button3Right=true
+local consumed, events=callback(mouse(T.otherMouseDown,3,0))
+assert(consumed and events[1].key=="right" and callback(mouse(T.otherMouseUp,3,0)))
+assert(callback(mouse(T.rightMouseDown,1,0)))
+consumed, events=callback(mouse(T.rightMouseUp,1,2))
+assert(consumed and #events==2 and not callback(events[1]) and not callback(events[2]))
+assert(callback(mouse(T.rightMouseDown,1,120)))
+assert(callback(mouse(T.rightMouseDragged,1,0)))
+consumed,events=callback(mouse(T.rightMouseUp,1,110))
+assert(consumed and events[1].key=="w" and events[1].mods[1]=="cmd" and not events[2].on)
+
+-- 实机三指点按会穿插左键事件，或先按出双指右键再落下第三指。
+local function touches(ms,ts,button)
+    local e=mouse(T.gesture,0,0)
+    e.timestamp=function() return 1e9+ms*1e6 end
+    e.getTouches=function() return ts end
+    e.getButtonState=function(_,b) return b==button end
+    local _,out=callback(e)
+    return out
+end
+local function click(ms, kind, x)
+    local e=mouse(kind,kind==T.rightMouseUp and 1 or 0,x or 0)
+    e.timestamp=function() return 1e9+ms*1e6 end
+    return callback(e)
+end
+local function isClose(seq)
+    return seq and #seq==2 and seq[1].key=="w" and seq[1].mods[1]=="cmd"
+end
+touches(0,frame("began"))
+assert(click(15,T.leftMouseDown))
+touches(16,frame("stationary"),0)
+consumed,events=click(108,T.leftMouseUp)
+assert(consumed and isClose(events))
+assert(not touches(154,{finger(1,"stationary"),finger(2,"ended"),finger(3,"ended")}))
+assert(not touches(177,{finger(1,"ended")}))
+assert(not callback(mouse(T.leftMouseDown,0,0)))
+touches(0,frame("began"),0)
+consumed,events=click(119,T.leftMouseUp)
+assert(not consumed and isClose(events))
+assert(not touches(180,frame("ended")))
+touches(0,frame("began",2))
+assert(callback(mouse(T.rightMouseDown,1,0)))
+touches(21,{finger(1,"stationary"),finger(2,"stationary"),finger(3,"began")},1)
+consumed,events=click(136,T.rightMouseUp)
+assert(consumed and isClose(events), "三指点按不能同时弹出右键菜单")
+assert(not touches(164,frame("ended")))
+touches(0,frame("began"))
+assert(callback(mouse(T.leftMouseDown,0,0)))
+consumed,events=callback(mouse(T.leftMouseDragged,0,10))
+assert(consumed and events[1]:getType()==T.leftMouseDown and events[2]:getType()==T.leftMouseDragged)
+assert(not callback(mouse(T.leftMouseUp,0,10)))
+assert(not touches(165,frame("ended")))
+touches(0,frame("began"))
+callback(mouse(T.scrollWheel,0,0))
+assert(not touches(155,frame("ended")))
+
+-- 实体按压和轻点使用独立的时间限制。按压时允许极小的鼠标抖动。
+touches(0,frame("began"))
+assert(click(60,T.leftMouseDown))
+assert(click(79,T.leftMouseDragged,2))
+touches(310,frame("stationary"),0)
+consumed, events=click(420,T.leftMouseUp)
+assert(consumed and isClose(events))
+assert(not touches(508,frame("ended")))
+touches(0,frame("began"))
+assert(not touches(320,frame("ended")))
+touches(0,frame("began"))
+assert(click(82,T.leftMouseDown))
+consumed,events=click(610,T.leftMouseUp)
+assert(consumed and not events)
+assert(not touches(620,frame("ended")))
+touches(0,frame("began"))
+assert(click(50,T.leftMouseDown))
+assert(isClose(touches(270,frame("ended"))))
+consumed,events=click(273,T.leftMouseUp)
+assert(consumed and not events)
+touches(0,frame("began"))
+assert(click(50,T.leftMouseDown))
+touches(104,{finger(4,"began")},0)
+consumed,events=click(180,T.leftMouseUp)
+assert(consumed and not events)
+assert(not touches(191,frame("ended",4)))
+
+-- 分别覆盖短折返、斜线、抖动和没有折返的单向滑动。
+check("close", 100,0, 0,18, 55,30)
+check("close", 35,0, 0,1, 17,2)
+check("switch", 0,100, 2,0, 5,54)
+check("cmdClick", 0,0, 4,90, 7,45)
+check(nil, 100,0, 0,1, 4,2)
+check(nil, 100,0, 0,1, 0,25)
+check(nil, 100,0, 0,1, 0,0)
+check(nil, 0,100, 0,0)
+assert(not callback(mouse(T.scrollWheel,0,0)))
+assert(callback(mouse(T.rightMouseDown,1,100)))
+assert(callback(mouse(T.scrollWheel,0,0)))
+assert(callback(mouse(T.rightMouseDragged,0,0)))
+consumed,events=callback(mouse(T.rightMouseUp,1,50))
+assert(consumed and isClose(events))
+-- 按键事件漏掉一帧的右键拖动仍能识别。
+assert(callback(mouse(T.rightMouseDragged,1,100)))
+assert(callback(mouse(T.rightMouseDragged,1,0)))
+consumed,events=callback(mouse(T.rightMouseUp,1,50))
+assert(not consumed and isClose(events))
+
+touches(1000,frame("began",2))
+assert(not callback(mouse(T.scrollWheel,0,0)))
+assert(not touches(1020,frame("ended",2)))
+touches(1100,frame("began",2))
+assert(click(1120,T.leftMouseDown,100))
+assert(click(1200,T.leftMouseDragged,0))
+consumed,events=click(1240,T.leftMouseUp,50)
+assert(consumed and isClose(events),"双指按出左键时也能绘图")
+touches(1260,frame("ended",2))
+assert(not click(1300,T.leftMouseDown,100))
+touches(1310,frame("began",2),0)
+assert(click(1350,T.leftMouseDragged,0))
+consumed,events=click(1400,T.leftMouseUp,50)
+assert(not consumed and isClose(events))
+touches(1420,frame("ended",2))
+
+-- 指针不动时从触点相对位移还原轨迹。
+touches(1500,frame("began",2))
+assert(click(1520,T.leftMouseDown))
+touches(1540,frame("stationary",2),0)
+touches(1590,{finger(1,"moved",-0.10),finger(2,"stationary")},0)
+touches(1640,{finger(1,"moved",0),finger(2,"stationary")},0)
+consumed,events=click(1650,T.leftMouseUp)
+assert(consumed and isClose(events))
+touches(1660,frame("ended",2))
+assert(not click(1800,T.leftMouseDown))
+assert(not click(1810,T.leftMouseDragged,80))
+assert(not click(1850,T.leftMouseUp))
+
+-- 双指按下后第三指赶到，三指手势接管，不能留下未结束的绘图。
+touches(2000,frame("began",2))
+assert(click(2010,T.leftMouseDown))
+touches(2020,{finger(1,"stationary"),finger(2,"stationary"),finger(3,"began")},0)
+consumed,events=click(2120,T.leftMouseUp)
+assert(consumed and isClose(events))
+assert(not touches(2180,frame("ended")))
+assert(not callback(mouse(T.scrollWheel,0,0)))

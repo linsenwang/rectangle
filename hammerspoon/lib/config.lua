@@ -13,6 +13,21 @@ local capsWriterDir = downloads .. "CapsWriter-Offline"
 CONFIG_PATH = (hs.configdir or (home .. "/.hammerspoon")):gsub("/+$", "") .. "/"
 EDGEDOCK_STATE_FILE = CONFIG_PATH .. "edge_dock_state.json"
 
+-- 手势开关。BTT 在运行时默认让它处理，避免一次手势触发两次。
+GestureConfig = {
+    deferToBTT = true,
+    threeFingerTap = true,
+    tapSeconds = 0.25,       -- 从第一指落下到最后一指抬起
+    pressSeconds = 0.55,     -- 三指实体按压从落指到松键的最长时间
+    joinSeconds = 0.10,      -- 三指需在此时间内落下
+    tapMovement = 0.035,     -- 单指最大位移，按触控板宽高归一化
+    drawings = true,
+    drawButton = 1,          -- 1 右键，2 中键，3 后退侧键
+    minSize = 30,            -- 轨迹最小跨度（屏幕点）
+    showTrail = true,
+    button3Right = false,    -- 与 BTT 全局 Button 3 的停用状态一致
+}
+
 -- ============================================
 -- CapsWriter 开关
 -- ============================================
