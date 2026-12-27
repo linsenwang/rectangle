@@ -46,6 +46,9 @@ local function finish(at)
 end
 
 start()
+assert(not finish(), "默认关闭三指轻触")
+GestureConfig.threeFingerTap=true
+start()
 assert(finish())
 assert(not finish())
 tap.reset()
@@ -77,6 +80,8 @@ tap.reset()
 tap.update(frame("began",2),0)
 tap.update({finger(3,"began")},0.13)
 assert(not finish())
+
+GestureConfig.threeFingerTap=false
 
 -- 通过替身验证事件分发，测试不会真的发送快捷键。
 local callback, sync, btt
@@ -189,7 +194,7 @@ assert(not touches(320,frame("ended")))
 touches(0,frame("began"))
 assert(click(82,T.leftMouseDown))
 consumed,events=click(610,T.leftMouseUp)
-assert(consumed and not events)
+assert(consumed and isClose(events))
 assert(not touches(620,frame("ended")))
 touches(0,frame("began"))
 assert(click(50,T.leftMouseDown))
@@ -261,3 +266,72 @@ consumed,events=click(2120,T.leftMouseUp)
 assert(consumed and isClose(events))
 assert(not touches(2180,frame("ended")))
 assert(not callback(mouse(T.scrollWheel,0,0)))
+
+
+-- 轻触抬指时 macOS 可能在同一毫秒补发鼠标按下和松开。
+for _,kind in ipairs({T.leftMouseDown,T.rightMouseDown}) do
+    touches(3000,frame("began"))
+    assert(click(3100,kind))
+    consumed,events=click(3100,kind==T.leftMouseDown and T.leftMouseUp or T.rightMouseUp)
+    assert(consumed and not events)
+    assert(not touches(3101,frame("ended")))
+end
+touches(4000,frame("began"))
+assert(not touches(4100,frame("ended")))
+
+-- 同一组三指保持接触，按实际松键间隔连续按五次。第一下按住超过两秒。
+touches(5000,frame("began"))
+for _,times in ipairs({{487,2754},{3574,3787},{4338,4593},{5119,5358},{5973,6241}}) do
+    local down,up=5000+times[1],5000+times[2]
+    assert(click(down,T.leftMouseDown))
+    assert(not touches(down+1,frame("stationary"),0))
+    assert(not touches(up-5,frame("stationary"),0))
+    consumed,events=click(up,T.leftMouseUp)
+    assert(consumed and isClose(events),"每次独立松键都应触发一次关闭")
+    assert(not touches(up+1,frame("stationary")))
+end
+assert(not touches(11316,frame("ended")),"最后抬指不能重复关闭")
+
+-- 先放一指，过一会儿再放好其他两指。轻点时间限制不应影响实体按压。
+touches(12000,frame("began",1))
+touches(13700,{finger(1,"stationary"),finger(2,"began"),finger(3,"began")})
+assert(click(14200,T.leftMouseDown))
+consumed,events=click(16500,T.leftMouseUp)
+assert(consumed and isClose(events))
+assert(not touches(16600,frame("ended")))
+
+-- 单指移动指针后不离开触控板，再补两指按压。触点数组顺序不固定。
+local function slideThenJoin(ms)
+    touches(ms,frame("began",1))
+    touches(ms+150,{finger(1,"moved",0.16)})
+    touches(ms+250,{finger(1,"moved",0.32)})
+    touches(ms+300,{finger(3,"began"),finger(2,"began"),finger(1,"stationary",0.32)})
+end
+slideThenJoin(17000)
+assert(click(17360,T.leftMouseDown),"单指滑动不能取消后续三指按压")
+consumed,events=click(17510,T.leftMouseUp)
+assert(consumed and isClose(events))
+assert(not touches(17540,{finger(1,"ended",0.32),finger(2,"ended"),finger(3,"ended")}))
+
+-- 第三指落下后再移动，应取消关闭。
+slideThenJoin(18000)
+assert(click(18360,T.leftMouseDown))
+touches(18400,{finger(1,"moved",0.39),finger(2,"stationary"),finger(3,"stationary")},0)
+consumed,events=click(18470,T.leftMouseUp)
+assert(consumed and not events)
+assert(not touches(18540,frame("ended")))
+slideThenJoin(19000)
+assert(not touches(19380,{finger(1,"ended",0.32),finger(2,"ended"),finger(3,"ended")}))
+
+-- 成功关闭后只抬两指，留一指定位后重复按压。
+slideThenJoin(20000)
+assert(click(20310,T.leftMouseDown))
+consumed,events=click(20410,T.leftMouseUp)
+assert(consumed and isClose(events))
+touches(20430,{finger(1,"stationary",0.32),finger(2,"ended"),finger(3,"stationary")})
+touches(20460,{finger(1,"stationary",0.32),finger(3,"ended")})
+touches(20600,{finger(1,"moved",-0.09)})
+touches(20700,{finger(1,"stationary",-0.09),finger(2,"began"),finger(3,"began")})
+assert(click(20750,T.leftMouseDown))
+consumed,events=click(20860,T.leftMouseUp)
+assert(consumed and isClose(events))

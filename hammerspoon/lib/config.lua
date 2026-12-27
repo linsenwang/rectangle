@@ -16,10 +16,10 @@ EDGEDOCK_STATE_FILE = CONFIG_PATH .. "edge_dock_state.json"
 -- 手势开关。BTT 在运行时默认让它处理，避免一次手势触发两次。
 GestureConfig = {
     deferToBTT = true,
-    threeFingerTap = true,
+    threeFingerTap = false,  -- 轻触不关闭窗口
+    threeFingerPress = true, -- 保留按下触控板后松键关闭
     tapSeconds = 0.25,       -- 从第一指落下到最后一指抬起
-    pressSeconds = 0.55,     -- 三指实体按压从落指到松键的最长时间
-    joinSeconds = 0.10,      -- 三指需在此时间内落下
+    joinSeconds = 0.10,      -- 仅轻触要求三指在此时间内落下
     tapMovement = 0.035,     -- 单指最大位移，按触控板宽高归一化
     drawings = true,
     drawButton = 1,          -- 1 右键，2 中键，3 后退侧键

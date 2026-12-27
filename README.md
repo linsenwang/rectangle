@@ -214,7 +214,7 @@ BetterTouchTool（BTT）运行时，Hammerspoon 暂停下表中的手势，退�
 
 | 操作 | 发送的按键 |
 |------|----------|
-| 触控板三指轻点并抬起 | ⌘W |
+| 触控板三指按下并松开 | ⌘W |
 | 按住右键向左划，再向右折返一段 | ⌘W |
 | 按住右键画 V（先下后上） | ⌘ + 左键点击松开处 |
 | 按住右键先上后下 | ⌘Tab |
@@ -223,7 +223,7 @@ BetterTouchTool（BTT）运行时，Hammerspoon 暂停下表中的手势，退�
 
 在触控板上用两指按出咔哒感，保持按下再移动，蓝线会显示绘图轨迹。双指不按下时仍可正常滚动。绘图在松键时识别，最小跨度为 30 个屏幕点。单击右键仍会打开菜单，按住 Option 再按右键可绕过绘图。全局 Button 3 → 右方向键默认关闭，可设 `button3Right = true`。Button 4 仍由 CapsWriter 处理。
 
-三指需在 100 毫秒内落下。轻点时需在 250 毫秒内全部抬起。实体按压时，落指后 550 毫秒内松键即可关闭，不必等手指离开触控板。拖移、滚动、按住修饰键或出现第四指都会取消本次识别。
+三指按压（`threeFingerPress`）默认开启。单指滑动后可直接补两指按下，无需先抬手。三根手指可以一直放在触控板上，每次按下再松开关闭一次，按住期间不会连续关闭。拖移、滚动、按住修饰键或出现第四指都会取消识别。轻触关闭默认停用，如需恢复可将 `threeFingerTap` 设为 `true`。只有轻触要求三指在 100 毫秒内落下、250 毫秒内全部抬起。
 
 ## Edge Dock 使用说明
 
@@ -288,6 +288,8 @@ BetterTouchTool（BTT）运行时，Hammerspoon 暂停下表中的手势，退�
 | 功能 | 文件 |
 | --- | --- |
 | 快捷键定义与帮助面板 | `shortcuts.lua` 定义按键，`shortcut_help.lua` 绘制面板 |
+| 触控板和鼠标输入 | `input_gestures.lua` 对接系统事件和 BTT，`touch_contacts.lua` 跟踪触点，`trackpad_gestures.lua` 判断轻触 |
+| 按压与绘图 | `gesture_session.lua` 管理一次按压，`gesture_drawing.lua` 收集轨迹，`gesture_recognizer.lua` 匹配形状，`gesture_actions.lua` 发送按键、回放点击和绘制蓝线 |
 | 屏幕提示与日志 | `feedback.lua` 格式化内容，`alert.lua` 控制弹窗样式和位置 |
 | 窗口位置与大小 | `window_geometry.lua` 计算边距、设置和还原位置，`window_actions.lua` 处理分屏、移动和交换 |
 | 窗口选择与自动关闭 | `window_focus.lua` 选择前台窗口，`window_auto_close.lua` 关闭闲置窗口 |
