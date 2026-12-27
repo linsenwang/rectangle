@@ -6,15 +6,18 @@ local M = {}
 
 -- 按键有时先于触点到达。只在短暂的起始阶段允许补指，已开始的绘图不能变成关闭。
 local settleSeconds = 0.085
-local minPressSeconds = 0.012  -- 排除 macOS 在轻触时同一毫秒补发的按下和松开
+-- 触点结束与松键可能乱序，最多容许两帧。抬指本身永远不触发实体按压动作。
+local releaseGrace = 0.035
+-- 紧贴松键的重复按下可能持续数百毫秒，不能只比较两次松键的间隔。
+local minReleaseSeconds = 0.005
 
-function M.new(cfg)
+function M.new(cfg, onPress)
     local pad = Trackpad.new(cfg)
-    local active
+    local active, lastClose
 
     local function reset()
         pad.reset()
-        active = nil
+        active, lastClose = nil, nil
     end
 
     local function path()
@@ -55,8 +58,22 @@ function M.new(cfg)
     end
 
     local function finishPress(s, now)
-        s.mode = "done"
-        if now-s.at >= minPressSeconds then return "close" end
+        -- 只从上次有效关闭计时，回弹不推迟下次正常按压。
+        local source = s.liftAt and "upAfterLift" or "up"
+        local duration = now - s.at
+        local gap = lastClose and now - lastClose
+        local result = "close"
+        if s.liftAt and now-s.liftAt > releaseGrace then
+            result = "late"
+        elseif duration < (cfg.minPressSeconds or 0.035) then
+            result = "short"
+        elseif lastClose and (s.at-lastClose < minReleaseSeconds or gap < (cfg.closeInterval or 0.15)) then
+            result = "duplicate"
+        else
+            lastClose = now
+        end
+        if onPress then onPress(now, duration, gap, source, result) end
+        if result == "close" then return result end
     end
 
     local function touches(list, now, held, blocked)
@@ -67,7 +84,7 @@ function M.new(cfg)
             if tapped then return false,"close" end
             return false
         end
-        if blocked or not frame.valid or frame.count > 3 then s.mode = "cancel" end
+        if blocked or not frame.valid or frame.count > 3 or s.liftAt then s.mode = "cancel" end
         -- 只允许从普通点击升级为绘图或按压，从未移动的绘图升级为按压。
         if now-s.at <= settleSeconds and held == s.button and not path() then
             local mode = classify(s.button, frame)
@@ -84,8 +101,10 @@ function M.new(cfg)
             if Contacts.moved(s.origin, frame, cfg.tapMovement) then
                 s.mode = "cancel"
             elseif frame.count == 0 then
-                -- 某些设备先上报全部抬指，稍后才发 mouseUp。
-                return false,finishPress(s, now)
+                -- 触点全部消失但按键仍按住时，取消本次识别，避免拖移结束被当成关闭。
+                s.liftAt = now
+                if held == s.button then s.mode = "cancel" end
+                if onPress then onPress(now, now-s.at, nil, "lift", s.mode=="cancel" and "held" or "wait") end
             end
         end
         return false
@@ -93,6 +112,7 @@ function M.new(cfg)
 
     local function mouse(phase, button, now, pos, blocked)
         if phase == "down" then
+            if active and active.liftAt then active = nil end
             if active and active.button ~= button then
                 active.mode = "cancel"
                 return false

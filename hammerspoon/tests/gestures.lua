@@ -91,6 +91,7 @@ function listener:stop() self.active=false end
 function listener:isEnabled() return self.active end
 local T = setmetatable({}, {__index=function(_,k) return k end})
 local E = {types=T,properties=T}
+local base = 1e9
 local function mouse(kind, button, x, tag)
     return {
         getType=function() return kind end,
@@ -99,7 +100,7 @@ local function mouse(kind, button, x, tag)
         copy=function(self) local c=mouse(kind,button,x,tag) c.timestamp=self.timestamp return c end,
         getFlags=function() return {} end,
         location=function() return {x=x,y=0} end,
-        timestamp=function() return 1e9 end,
+        timestamp=function() return base end,
     }
 end
 E.newKeyEvent=function(mods,key,on) return {mods=mods,key=key,on=on} end
@@ -137,9 +138,11 @@ consumed,events=callback(mouse(T.rightMouseUp,1,110))
 assert(consumed and events[1].key=="w" and events[1].mods[1]=="cmd" and not events[2].on)
 
 -- 实机三指点按会穿插左键事件，或先按出双指右键再落下第三指。
+-- 从零开始的独立用例各占一个时间段，同一连按用例保留原始时间间隔。
 local function touches(ms,ts,button)
+    if ms == 0 then base = base + 1e9 end
     local e=mouse(T.gesture,0,0)
-    e.timestamp=function() return 1e9+ms*1e6 end
+    e.timestamp=function() return base+ms*1e6 end
     e.getTouches=function() return ts end
     e.getButtonState=function(_,b) return b==button end
     local _,out=callback(e)
@@ -147,7 +150,7 @@ local function touches(ms,ts,button)
 end
 local function click(ms, kind, x)
     local e=mouse(kind,kind==T.rightMouseUp and 1 or 0,x or 0)
-    e.timestamp=function() return 1e9+ms*1e6 end
+    e.timestamp=function() return base+ms*1e6 end
     return callback(e)
 end
 local function isClose(seq)
@@ -160,8 +163,9 @@ consumed,events=click(108,T.leftMouseUp)
 assert(consumed and isClose(events))
 assert(not touches(154,{finger(1,"stationary"),finger(2,"ended"),finger(3,"ended")}))
 assert(not touches(177,{finger(1,"ended")}))
+base = base + 1e9
 assert(not callback(mouse(T.leftMouseDown,0,0)))
-touches(0,frame("began"),0)
+touches(1,frame("began"),0)
 consumed,events=click(119,T.leftMouseUp)
 assert(not consumed and isClose(events))
 assert(not touches(180,frame("ended")))
@@ -198,9 +202,9 @@ assert(consumed and isClose(events))
 assert(not touches(620,frame("ended")))
 touches(0,frame("began"))
 assert(click(50,T.leftMouseDown))
-assert(isClose(touches(270,frame("ended"))))
+assert(not touches(270,frame("ended")))
 consumed,events=click(273,T.leftMouseUp)
-assert(consumed and not events)
+assert(consumed and isClose(events))
 touches(0,frame("began"))
 assert(click(50,T.leftMouseDown))
 touches(104,{finger(4,"began")},0)

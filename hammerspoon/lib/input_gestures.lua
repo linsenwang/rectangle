@@ -1,9 +1,17 @@
 -- Hammerspoon 适配层。把原始事件交给一个按压会话，再执行其返回的动作。
 local cfg = GestureConfig
-local session = require("gesture_session").new(cfg)
+-- 仅在内存保留最近 12 次三指按压的判定，不采集按键内容、窗口、坐标。
+local recentPresses = {}
+local function recordPress(at, duration, gap, source, result)
+    if #recentPresses == 12 then table.remove(recentPresses, 1) end
+    recentPresses[#recentPresses+1] = {
+        at=at, duration=duration, gap=gap, source=source, result=result,
+    }
+end
+local session = require("gesture_session").new(cfg, recordPress)
 local actions = require("gesture_actions")
 local trail = actions.trail()
-local M = {}
+local M = {recentPresses=recentPresses}
 local event = hs.eventtap.event
 local T, P = event.types, event.properties
 local savedDown, sideDown

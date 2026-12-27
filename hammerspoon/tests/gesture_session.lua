@@ -32,8 +32,8 @@ for button=0,1 do
                 expectNone(s.touches(frame("stationary",3),0.12,button))
                 local t=0.1+duration
                 if lift then
-                    assert(action(s.touches(frame("ended",3),t))=="close")
-                    expectNone(s.mouse("up",button,t+0.01,p))
+                    expectNone(s.touches(frame("ended",3),t))
+                    assert(action(s.mouse("up",button,t+0.01,p))=="close")
                 else
                     assert(action(s.mouse("up",button,t,p))=="close")
                     expectNone(s.touches(frame("ended",3),t+0.01))
@@ -98,3 +98,106 @@ s.touches(frame("began",3),0)
 assert(s.mouse("down",0,0.1,p))
 expectNone(s.touches(frame("ended",3,0.1),0.2))
 expectNone(s.mouse("up",0,0.21,p))
+
+-- 三指连续按压后的短促回弹、重复松开和另一种按键事件都不能多关一次。
+local function burst(button, liftFirst)
+    local test=Sessions.new(cfg)
+    test.touches(frame("began",3),0)
+    local function press(startAt, endAt, key, lift)
+        assert(test.mouse("down",key,startAt,p))
+        if lift then
+            expectNone(test.touches(frame("ended",3),endAt))
+            local result=action(test.mouse("up",key,endAt+0.003,p))
+            test.touches(frame("began",3),endAt+0.006)
+            return result
+        end
+        return action(test.mouse("up",key,endAt,p))
+    end
+    assert(press(0.02,0.13,0)=="close")
+    assert(press(0.19,0.31,0,liftFirst)=="close")
+    assert(not press(0.325,0.352,button),"短促回弹多关一次")
+    assert(not press(0.36,0.43,button),"连按结束后重复关闭")
+    assert(press(0.46,0.55,0)=="close","被过滤的事件不能延长间隔")
+    expectNone(test.mouse("up",0,0.56,p))
+    expectNone(test.touches(frame("ended",3),0.59))
+end
+for button=0,1 do
+    burst(button,false)
+    burst(button,true)
+end
+
+-- 复现诊断中两次松键后再次进入按压，直到全部抬指仍未收到匹配松键。
+-- 只回放已记录的时间关系，不假设第二次按下来自哪个设备。
+for _,timing in ipairs({{0.530080,0.448586,2.140510},{0.179963,0.088159,4.142016}}) do
+    local t = Sessions.new(cfg)
+    t.touches(frame("began",3),0)
+    assert(t.mouse("down",0,0.01,p))
+    local up = 0.01 + timing[1]
+    assert(action(t.mouse("up",0,up,p))=="close")
+    local down = up+timing[2]
+    t.touches(frame("stationary",3),down-0.01)
+    assert(t.mouse("down",0,down,p))
+    local lift = down+timing[3]
+    expectNone(t.touches(frame("ended",3),lift,0))
+    expectNone(t.mouse("up",0,lift+0.3,p))
+    t.touches(frame("began",3),lift+0.5)
+    assert(t.mouse("down",0,lift+0.6,p))
+    assert(action(t.mouse("up",0,lift+0.8,p))=="close")
+end
+
+-- 即使抬指帧已报告按键松开，也不能用它替代真实 mouseUp。
+for button=0,1 do
+    for _,late in ipairs({0.080,0.500}) do
+        local test=Sessions.new(cfg)
+        test.touches(frame("began",3),0)
+        assert(test.mouse("down",button,0.1,p))
+        expectNone(test.touches(frame("ended",3),4.24))
+        expectNone(test.mouse("up",button,4.24+late,p))
+    end
+    local test=Sessions.new(cfg)
+    test.touches(frame("began",3),0)
+    assert(test.mouse("down",button,0.1,p))
+    expectNone(test.touches(frame("ended",3),2.24,button))
+    expectNone(test.mouse("up",button,2.245,p))
+end
+
+-- 非空帧完整描述当前触点。移动或抬指时即使 ID 改变，也不允许残留触点。
+local function renumber(phase,n,base)
+    local touches=frame(phase,n)
+    for i,t in ipairs(touches) do t.identity=base+i end
+    return touches
+end
+local contacts=require("touch_contacts").new()
+contacts.update(frame("began",2),0)
+local moved=contacts.update(renumber("moved",2,20),0.01)
+assert(moved.valid and moved.count==2 and moved.points[1] and moved.points[2])
+assert(not contacts.update({},0.02) and contacts.current(0.02)==moved)
+assert(contacts.update(renumber("ended",2,30),0.03).count==0)
+assert(not contacts.current(0.04))
+
+s.reset()
+s.touches(frame("began",2),0)
+s.touches(renumber("moved",2,20),0.01)
+s.touches(renumber("ended",2,20),0.02)
+s.touches(renumber("began",1,40),0.03)
+assert(not s.mouse("down",0,0.04,p),"单指不能被残留触点变成三指")
+expectNone(s.mouse("up",0,0.15,p))
+s.touches(frame("began",3),0.2)
+assert(s.mouse("down",0,0.22,p))
+local changed=renumber("stationary",3,50)
+changed[1],changed[3]=changed[3],changed[1]
+s.touches(changed,0.24,0)
+assert(action(s.mouse("up",0,0.35,p))=="close","换 ID 不应取消静止的三指按压")
+
+-- 实机先松键，约 55 微秒后又报告按下，第二次松键却在 692 毫秒后。
+-- 仅比较两次松键时间会导致多关一个窗口。
+s.reset()
+s.touches(frame("began",3),0)
+s.mouse("down",0,0.01,p)
+local firstUp=0.01+0.187569041
+assert(action(s.mouse("up",0,firstUp,p))=="close")
+s.mouse("down",0,firstUp+0.0000545,p)
+expectNone(s.mouse("up",0,firstUp+0.691978292,p))
+s.touches(frame("stationary",3),0.93)
+s.mouse("down",0,0.94,p)
+assert(action(s.mouse("up",0,1.05,p))=="close")

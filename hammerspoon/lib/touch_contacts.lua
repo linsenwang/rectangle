@@ -1,6 +1,16 @@
--- 按设备和触点 ID 合并增量帧。返回独立快照，按键可以保存当时的坐标。
+-- 非空的触摸帧给出当前触点和本帧结束的触点。只用上一帧定位手指，不累加触点。
 local M = {}
 local staleAfter = 1
+
+-- 系统有时会给移动中的同一根手指换 ID。优先匹配原 ID，其余按最近位置一一对应。
+local function nearest(available, p)
+    local best, dist
+    for id,q in pairs(available) do
+        local d = (p.x-q.x)^2 + (p.y-q.y)^2
+        if not dist or d < dist then best, dist = id, d end
+    end
+    return best
+end
 
 function M.new()
     local frame
@@ -8,41 +18,45 @@ function M.new()
 
     local function update(touches, now)
         if not touches or #touches == 0 then return nil end
-        local previous = frame
-        -- 休眠或重载可能漏掉全部抬指。只在整帧都是新触点时丢弃旧设备状态。
-        if previous and now - previous.at > staleAfter then
-            previous = nil
-            for _,t in ipairs(touches) do
-                if t.phase ~= "began" then previous = frame break end
+        local points, ended, available, ids = {}, {}, {}, {}
+        local device = touches[1].device
+        local valid, count = not frame or frame.device == device, 0
+        if frame and frame.device == device then
+            for id,p in pairs(frame.points) do available[id] = p end
+            -- 预留未换 ID 的手指，使结果与事件数组的顺序无关。
+            for i,t in ipairs(touches) do
+                if available[t.identity] then
+                    ids[i], available[t.identity] = t.identity, nil
+                end
             end
         end
-        local points, ended = {}, {}
-        if previous then
-            for id,p in pairs(previous.points) do points[id] = p end
-        end
-        local device = previous and previous.device or touches[1].device
-        local valid = not previous or previous.valid
-        for _,t in ipairs(touches) do
-            local id, p = t.identity, t.normalizedPosition
-            if t.type ~= "indirect" or t.resting or not id or not p or t.device ~= device then
+        for i,t in ipairs(touches) do
+            local p = t.normalizedPosition
+            if t.type ~= "indirect" or t.resting or not t.identity or not p or t.device ~= device then
                 valid = false
-            elseif t.phase == "cancelled" or t.phase == "ended" then
-                if t.phase == "cancelled" or not points[id] then valid = false end
-                points[id], ended[id] = nil, p
             else
-                if t.phase == "began" and points[id] then valid = false end
-                points[id] = p
+                local id = ids[i]
+                if not id and t.phase ~= "began" then
+                    id = nearest(available, p)
+                    if id then available[id] = nil end
+                end
+                id = id or t.identity
+                if points[id] or ended[id] then valid = false end
+                if t.phase == "cancelled" or t.phase == "ended" or t.touching == false then
+                    if t.phase == "cancelled" then valid = false end
+                    ended[id] = p
+                else
+                    points[id] = p
+                    count = count + 1
+                end
             end
         end
-        local count = 0
-        for _ in pairs(points) do count = count + 1 end
         local result = {points=points, ended=ended, count=count, at=now, device=device, valid=valid}
         frame = count > 0 and result or nil
         return result
     end
 
     local function current(now)
-        -- 不用陈旧的触点拦截普通鼠标。静止后再次按压可通过随后的触点帧确认。
         if frame and now - frame.at <= staleAfter then return frame end
     end
     return {update=update, current=current, reset=reset}
