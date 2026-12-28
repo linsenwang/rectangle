@@ -19,3 +19,6 @@ test:
 			printf 'FAIL %s\n%s\n' "$$file" "$$output"; exit 1; \
 		fi; \
 	done
+
+bin/charge-limit: bin/charge-limit.c
+	/usr/bin/clang -Wall -Wextra -Werror -O2 -framework IOKit -framework CoreFoundation -o $@ $<

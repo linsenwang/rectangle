@@ -1,0 +1,72 @@
+#!/bin/sh
+# 普通用户调用。设备写入只通过编译好的工具执行，绝不以管理员身份加载 Lua 文件。
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+uid=$(id -u)
+[ "$uid" -ne 0 ] || { echo '请直接运行，不要用 sudo 启动安装脚本' >&2; exit 1; }
+tool=$(cd "$(dirname "$0")" && pwd -P)/charge-limit
+helper=/Library/PrivilegedHelperTools/local.hammerspoon.charge-limit
+rule=/private/etc/sudoers.d/hs-charge-limit-$uid
+
+case "${1-}" in
+install)
+    "$tool" status >/dev/null
+    # macOS 不允许管理员安装进程直接读取用户的「下载」目录。
+    stage=$(mktemp -d /private/tmp/hs-charge.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    cp "$tool" "$stage/tool"
+    hash=$(shasum -a 256 "$stage/tool" | cut -d' ' -f1)
+    osascript - "$stage/tool" "$helper" "$rule" "$uid" "$hash" <<'APPLESCRIPT'
+on run argv
+    set src to quoted form of item 1 of argv
+    set dest to quoted form of item 2 of argv
+    set rule to quoted form of item 3 of argv
+    set uid to item 4 of argv
+    set digest to quoted form of item 5 of argv
+    set scriptText to "set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+dest=" & dest & "
+rule=" & rule & "
+uid=" & uid & "
+tmp=$(mktemp -d /private/var/root/hs-charge.XXXXXXXX)
+trap 'rm -rf \"$tmp\"' EXIT
+install -m 0555 -o root -g wheel " & src & " \"$tmp/helper\"
+test \"$(shasum -a 256 \"$tmp/helper\" | cut -d' ' -f1)\" = " & digest & "
+printf '#%s ALL=(root) NOPASSWD: %s set *, %s off\\n' \"$uid\" \"$dest\" \"$dest\" > \"$tmp/rule\"
+chmod 0440 \"$tmp/rule\"
+visudo -c -O -P -f \"$tmp/rule\" >&2
+visudo -c -f /private/etc/sudoers >&2
+mv -f \"$tmp/helper\" \"$dest\"
+mv -f \"$tmp/rule\" \"$rule\"
+if ! visudo -c -f /private/etc/sudoers >&2; then rm -f \"$rule\"; exit 1; fi
+visudo -c 2>&1 || true"
+    do shell script scriptText with prompt "安装限充工具，允许当前账户免密设置电池上下限和关闭限充（专用 sudoers 规则）。" with administrator privileges
+end run
+APPLESCRIPT
+    ;;
+remove)
+    exec osascript - "$helper" "$rule" <<'APPLESCRIPT'
+on run argv
+    set cmd to "/bin/rm -f " & quoted form of item 2 of argv & "; if ! /bin/ls /private/etc/sudoers.d/hs-charge-limit-* >/dev/null 2>&1; then /bin/rm -f " & quoted form of item 1 of argv & "; fi"
+    do shell script cmd with prompt "移除当前账户的限充授权和不再使用的辅助工具。固件设置保持不变。" with administrator privileges
+end run
+APPLESCRIPT
+    ;;
+set|off)
+    if [ -x "$helper" ] && [ -f "$rule" ]; then
+        exec sudo -n "$helper" "$@"
+    fi
+    # 手动模式只为本次写入弹出系统认证。
+    exec osascript - "$tool" "$@" <<'APPLESCRIPT'
+on run argv
+    set cmd to ""
+    repeat with arg in argv
+        set cmd to cmd & " " & quoted form of (contents of arg)
+    end repeat
+    do shell script cmd with prompt "本次更改电池充电上限。" with administrator privileges
+end run
+APPLESCRIPT
+    ;;
+*) echo 'usage: charge-access install | remove | set LOW HIGH | off' >&2; exit 64 ;;
+esac

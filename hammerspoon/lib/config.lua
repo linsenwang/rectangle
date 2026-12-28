@@ -13,6 +13,15 @@ local capsWriterDir = downloads .. "CapsWriter-Offline"
 CONFIG_PATH = (hs.configdir or (home .. "/.hammerspoon")):gsub("/+$", "") .. "/"
 EDGEDOCK_STATE_FILE = CONFIG_PATH .. "edge_dock_state.json"
 
+-- 电池菜单。首次读取沿用现有固件区间，菜单选择保存到 hs.settings。
+BatteryConfig = {
+    enabled = true,
+    low = 79, high = 80,             -- 未设置区间时的预设
+    poll = 30,                       -- 睡眠期间由固件维持最后一次设置
+    pauseAt = 38, resumeAt = 35,     -- 可选高温限充，单位 °C
+    topUpHours = 6,                  -- 临时充满最长持续时间，拔电提前结束
+}
+
 -- 手势开关。BTT 在运行时默认让它处理，避免一次手势触发两次。
 GestureConfig = {
     deferToBTT = true,

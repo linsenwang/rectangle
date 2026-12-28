@@ -300,6 +300,7 @@ BetterTouchTool（BTT）运行时，Hammerspoon 暂停下表中的手势，退�
 | 贴边与停靠 | `mouse_snap.lua` 处理拖动吸附，`edge_dock.lua` 管理槽位，`edge_dock_automation.lua` 处理自动停靠 |
 | 截图与粘贴 | `screenshot_ocr.lua` 识别截图，`ordered_image_paste.lua` 按顺序粘贴图片 |
 | 设备自动化 | `bluetooth_auto_on.lua` 按网络开启蓝牙，`iloud_reconnect.lua` 重连音箱，`gamepad_launcher.lua` 启动手柄服务 |
+| 电池限充 | `battery_control.lua` 管理菜单和供电事件，`battery_policy.lua` 计算充电区间，`bin/charge-limit.c` 操作固件 |
 
 原有的 `OcrShotRun()`、`OrderedPasteRun()`、`OrderedPasteCancel()` 和手柄录音接口仍可使用。配置加载后，旧模块名和新模块名共用同一份 `require` 缓存。
 
@@ -444,6 +445,29 @@ A: 确保 Hammerspoon 有屏幕录制权限（系统设置 → 隐私与安全 �
 - 通过配置的 Python 和 `/opt/homebrew/bin/rsync` 做单向校验复制，不删除目标多余文件。更新前将被替换的版本放入卷根目录的 `.sync-history/目标目录/时间与随机编号/`。保留符号链接，链接指向的其他目录不会被复制。课程媒体库需另行备份。
 - `kind = "capswriter"` 使用听写项目内的 `archive_recordings.py`，需启用本机长期保存。可用 `rsync` 仅复制，或用单目标 `move` 先校验再释放满 `keepHours` 的录音和截图。点击历史仍能查看保留的文字。
 - 修改配置后重载，或在 Hammerspoon 控制台执行 `require("external_sync").run()`。用 `hs.inspect(require("external_sync").last)` 查看本次加载后各个目标的最近结果。传输期间请勿拔盘。历史版本不会自动删除，需留意剩余空间。
+
+## 电池限充
+
+点击 macOS 菜单栏的**电池图标**。图标内的数字表示充电上限，悬停可查看恢复阈值、上限和充电状态。菜单内可查看实际电量、电流、温度、循环次数和满充容量。固件与系统显示的电量可能相差几个百分点，系统充电标志也可能延迟约一分钟更新。
+
+接电时更改限充区间后，菜单每秒读取一次电流，持续最多 75 秒。若连续 3 次读数均不大于零，但系统仍显示充电中，菜单会注明「已停充（按电流判断）」。手动将上限降到当前显示电量或更低时，还会短暂提示停充。快速采样只读取状态，硬件实际充停时机由固件决定。
+
+- **常规限充** 提供预设及自定义区间。输入 `75-80` 表示下限 75%、上限 80%，固件决定实际充停时机。首次运行沿用已有区间。菜单选择保存在 Hammerspoon 的 `chargeLimit.v1` 设置中。
+- **临时充到 100%** 设置 99%～100%，检测到拔电、手动结束或经过 6 小时后恢复其他策略。
+- **每日充满时段** 在设定时间内允许充满，例如 `22:30-07:00`。仅在接电时生效，结束后恢复其他策略，不能保证某个时刻一定满电。
+- **合盖外接限充** 在合盖且使用外接显示器时切换到单独的区间。再次点击可取消。
+- **高温限充** 在电池温度达到 38 °C 时把上限收紧至触发时的原始电量或更低的既有上限，降到 35 °C 后恢复。仅在能读取传感器且原始电量至少为 40% 时触发。这项功能不会强制断开电源。
+- **关闭限充，交还系统** 禁用固件限充，停止自动写入。再次启用后恢复之前的常规区间。
+
+自动调节按高温、临时充满、每日时段、合盖外接、常规限充的顺序选择策略。后四项中选出当前区间后，高温策略可以进一步收紧上限。默认仅使用常规限充。供电和显示器变化、唤醒时重新检查，每 30 秒补查一次。Hammerspoon 退出或电脑睡眠期间不能切换策略，已有固件设置可能持续生效。检测到 AlDente 运行时暂停写入，请避免同时使用多个限充软件。
+
+### 安装和撤销
+
+仅适用于能读写 `bfD0`、`bfE0`、`bfF0` 的 Apple Silicon 固件。已在 M4、macOS 15.8.2 上验证。私有接口可能随固件升级改变。首次编译需要 Xcode 命令行工具。在 `hammerspoon` 目录执行 `make bin/charge-limit` 可重新编译，`bin/charge-limit status` 依次输出下限、上限、模式（2 开、0 关）、摄氏温度及电流（mA）。
+
+手动模式下，改动需要逐次系统授权。选择 **启用自动调节（一次授权）** 或运行 `bin/charge-access install` 安装 root 所有的 `/Library/PrivilegedHelperTools/local.hammerspoon.charge-limit`，并为当前 UID 写入 `/private/etc/sudoers.d/hs-charge-limit-<UID>`。该账户下的进程可免密调用这个工具的 `set LOW HIGH`（39 ≤ LOW < HIGH ≤ 100）和 `off`。工具拒绝其他写入参数，校验每次写入，失败时尝试恢复。更新 C 工具后需重新安装才能替换已授权的副本。
+
+要停用，请先在菜单选择 **关闭限充，交还系统**，再选择 **移除自动授权** 或运行 `bin/charge-access remove`。仅移除授权不会清除固件设置。若要隐藏菜单，将 `lib/config.lua` 的 `BatteryConfig.enabled` 设为 `false` 后重载。
 
 ## Hammerspoon 检查与测试
 

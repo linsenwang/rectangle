@@ -49,6 +49,7 @@ loadModule("window_focus")                          -- 前台窗口选择和微�
 loadModule("shortcuts")                             -- 快捷键定义、冲突检测和帮助内容
 loadModule("alert")                                 -- 统一弹窗（需早于其它模块加载）
 loadModule("auto_policy")                           -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
+loadModule("battery_control")                       -- 电池菜单、固件限充、临时充满与自动策略
 loadModule("screen_frame")                          -- 修正菜单栏状态切换后 hs.screen:frame() 的滞后
 loadModule("window_actions", "rectangle")           -- 窗口移动、缩放、分屏、交换和布局计算
 loadModule("mouse_snap")                            -- 鼠标贴边吸附（拖动窗口到边缘）

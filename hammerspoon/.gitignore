@@ -7,3 +7,6 @@ bin/nightshift
 *.log
 *.bak
 .DS_Store
+
+# 本机编译的 AppleSMC 限充工具
+/bin/charge-limit

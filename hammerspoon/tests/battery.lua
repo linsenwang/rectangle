@@ -1,0 +1,224 @@
+-- 不调用真实工具。模拟固件、菜单和授权，覆盖启动、写回和自动策略。
+package.path = "./lib/?.lua;" .. package.path
+local rule = require("battery_policy")
+local cfg = { enabled=true, low=79, high=80, pauseAt=38, resumeAt=35, poll=30, topUpHours=6 }
+local function checkRange(text, a, b)
+    local low, high = rule.parseRange(text)
+    assert(low == a and high == b, text)
+end
+checkRange(" 75 - 80 ", 75, 80)
+checkRange("39-40", 39, 40)
+checkRange("99-100", 99, 100)
+for _, text in ipairs({"78", "-20", "38-40", "80-80", "81-80", "80-101", "1.5-80", "1-80;exit"}) do
+    checkRange(text)
+end
+assert(not rule.window("11:12-11:12") and not rule.window("24:00-09:00"))
+assert(rule.scheduled("7:00-09:00", 420) and not rule.scheduled("07:00-09:00", 540))
+assert(rule.scheduled("22:30-07:00", 1350) and rule.scheduled("22:30-07:00", 419))
+assert(not rule.scheduled("22:30-07:00", 420))
+assert(not rule.parse("Error") and not rule.parse("79 80 1 25.0 18"))
+assert(rule.parse("79 80 2 - -").temp == nil and rule.parse("79 80 2 25.0 -18").current == -18)
+
+local p = {low=70, high=80, dock={low=65, high=75}, schedule="07:00-08:30", heat=true}
+local s = {auto=true, ac=true, docked=true, minute=200, now=100, temp=30, raw=72.9}
+local function expect(name, high)
+    local target = rule.target(p,s,cfg)
+    assert(target.name == name and target.high == high, target.name)
+    p.hold = target.hold
+end
+expect("合盖外接", 75)
+s.minute = 490
+expect("定时充满", 100)
+p.untilTime = 500
+expect("临时充满", 100)
+s.temp = 38
+expect("高温限充", 72)
+s.raw, s.temp = 70, 36
+expect("高温限充", 72)
+s.temp = nil
+expect("高温限充", 72)
+s.temp = 35
+expect("临时充满", 100)
+s.now = 500
+expect("定时充满", 100)
+s.ac = false
+expect("合盖外接", 75)
+s.auto = false
+expect("常规限充", 80)
+p.off = true
+expect("系统管理", nil)
+
+local ac, installed, conflict, writeError, failRead = true, true, false
+local charging, timer, notices = false, nil, 0
+local promptValue, docked
+local persisted, menu, count, firmware = nil, {}, 0, "79 80 2 25.0 -10"
+local function chain(self) return self end
+menu.setMenu = chain
+function menu:setTooltip(text) self.tip = text; return self end
+function menu:setIcon(icon, template)
+    assert(template and self.title == "")
+    self.icon = icon
+    return self
+end
+local draws = 0
+package.loaded.battery_icon = function(label) draws = draws + 1; return label end
+function menu:setTitle(title) self.title = title; return self end
+hs = {
+    configdir = "/example",
+    dialog = {textPrompt=function() return "保存", promptValue end},
+    menubar = {new=function() return menu end},
+    fs = {attributes=function(path)
+        if path == os.getenv("HOME") then return {uid=501} end
+        if path:find("sudoers.d") and not installed then return nil end
+        return {}
+    end},
+    settings = {get=function() return persisted end, set=function(_, v) persisted = v end},
+    application = {applicationsForBundleID=function() return conflict and {1} or {} end},
+    battery = {
+        percentage=function() return 80 end,
+        _appleSmartBattery=function()
+            return {ExternalConnected=ac, AppleRawCurrentCapacity=3940, AppleRawMaxCapacity=5000}
+        end,
+        isCharging=function() return charging end, powerSource=function() return ac and "AC Power" or "Battery Power" end,
+        cycles=function() return 171 end, designCapacity=function() return 5760 end,
+        maxCapacity=function() return 5419 end,
+    },
+}
+BatteryConfig = cfg
+package.loaded.feedback = {logger=function() return function() end end, show=function(_, _, opts)
+    if opts and opts.channel == "battery" then notices = notices + 1 end
+end}
+AutoPolicy = {
+    snapshot=function() return {external=true, lidClosed=docked} end,
+    new=function(spec) spec.start=chain; spec.debounced=function(self) self:apply() end; return spec end,
+    async={after=function(_, fn) fn() end,
+    every=function(interval, fn)
+        assert(interval == 1 and not timer)
+        timer = fn
+        return fn
+    end,
+    cancel=function(t) assert(t == timer); timer = nil end,
+    run=function(path, args, cb)
+        if args[1] == "status" then
+            if failRead then return cb(1, "", "failed") end
+            return cb(0, firmware, "")
+        end
+        count = count + 1
+        if installed then
+            assert(path == "/usr/bin/sudo" and args[1] == "-n")
+            table.remove(args,1); table.remove(args,1)
+        else
+            assert(path == "/example/bin/charge-access")
+        end
+        if writeError == "cancel" then return cb(1, "", "(-128)") end
+        if writeError == "mismatch" then return cb(0, firmware, "") end
+        if args[1] == "off" then firmware = firmware:gsub(" 2 ", " 0 ")
+        else firmware = args[2] .. " " .. args[3] .. " 2 25.0 0" end
+        cb(0, firmware, "")
+    end},
+}
+local m = require("battery_control")
+local function action(prefix)
+    for _, item in ipairs(m.items()) do
+        if item.title:find(prefix,1,true) == 1 then
+            assert(not item.disabled)
+            return item.menu or item.fn()
+        end
+    end
+    error(prefix)
+end
+assert(count == 0 and menu.icon == "80" and persisted.low == 79)
+assert(menu.tip:find("充电上限 80%% · 恢复阈值 79%%"))
+local before = draws
+action("常规限充  ")[2].fn()
+assert(draws == before and menu.tip:find("恢复阈值 75%%"))
+assert(count == 1 and persisted.low == 75)
+m.refresh()
+assert(count == 1)
+action("临时充到")
+assert(persisted.untilTime and menu.icon == "100" and count == 2)
+ac = false
+m.policy:apply()
+assert(not persisted.untilTime and menu.icon == "80" and count == 3)
+conflict, firmware = true, "65 70 2 25.0 0"
+m.refresh()
+assert(count == 3 and menu.icon == "Ⅱ")
+conflict = false
+m.refresh()
+assert(count == 4 and firmware:match("^75 80"))
+writeError = "mismatch"
+action("常规限充  ")[1].fn()
+assert(count == 5 and menu.icon == "!" and persisted.low == 75)
+m.policy:apply()
+assert(count == 5)
+writeError = nil
+m.refresh()
+action("关闭限充")
+assert(persisted.off and count == 6 and menu.icon == "–")
+m.refresh()
+assert(count == 6)
+action("启用限充")
+assert(not persisted.off and count == 7)
+installed, firmware = false, "65 70 2 25.0 0"
+m.refresh()
+assert(count == 7 and menu.icon == "70")
+writeError = "cancel"
+action("常规限充  ")[1].fn()
+assert(count == 8 and persisted.low == 75 and menu.icon == "70")
+failRead = true
+m.refresh()
+assert(count == 8 and menu.icon == "!")
+
+-- 外接屏切换、定时充电和高温限充共用同一组常规偏好。
+failRead, writeError, installed, ac, docked = false, nil, true, true, true
+m.refresh()
+promptValue = "70-75"
+action("合盖外接")
+assert(persisted.dock.high == 75 and menu.icon == "75")
+docked = false
+m.refresh()
+assert(menu.icon == "80")
+action("取消合盖")
+assert(not persisted.dock)
+local now = os.time()
+promptValue = os.date("%H:%M", now - 600) .. "-" .. os.date("%H:%M", now + 600)
+action("每日充满")
+assert(persisted.schedule == promptValue and menu.icon == "100")
+firmware = "99 100 2 39.0 250"
+action("高温限充")
+assert(persisted.heat and persisted.hold == 78 and menu.icon == "78")
+firmware = "77 78 2 36.5 0"
+m.refresh()
+assert(menu.icon == "78")
+firmware = "77 78 2 35.0 0"
+m.refresh()
+assert(not persisted.hold and menu.icon == "100")
+action("取消每日")
+assert(not persisted.schedule and menu.icon == "80" and persisted.low == 75)
+
+-- macOS 标志仍为充电中时，不能凭单次低读数判定停充；采样不触发写入。
+action("常规限充  ")[4].fn()
+charging = true
+local stale = timer
+action("常规限充  ")[2].fn()
+local writes = count
+stale()
+timer(); timer()
+assert(m.items()[1].title:find("充电中") and notices == 0)
+firmware = "75 80 2 25.5 360"
+timer()
+firmware = "75 80 2 25.6 -10"
+timer(); timer()
+assert(notices == 0)
+timer()
+assert(menu.tip:find("已停充") and m.items()[1].title:find("按电流判断") and notices == 1)
+assert(m.status().current == -10 and m.status().temp == 25.6)
+charging = false
+timer()
+assert(notices == 1 and menu.tip:find("已停止充电"))
+firmware = "75 80 2 25.6 330"
+timer(); timer(); timer()
+assert(menu.tip:find("充电中（按电流判断）"))
+ac = false
+timer()
+assert(not timer and menu.tip:find("电池供电") and count == writes)
