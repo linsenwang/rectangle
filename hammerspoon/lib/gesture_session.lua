@@ -11,7 +11,7 @@ local releaseGrace = 0.035
 -- 紧贴松键的重复按下可能持续数百毫秒，不能只比较两次松键的间隔。
 local minReleaseSeconds = 0.005
 
-function M.new(cfg, onPress)
+function M.new(cfg, onPress, recognizeDrawing)
     local pad = Trackpad.new(cfg)
     local active, lastClose
 
@@ -145,7 +145,7 @@ function M.new(cfg, onPress)
             if (pos.x-s.start.x)^2 + (pos.y-s.start.y)^2 >= 4^2 then return s.captured end
             return s.captured,finishPress(s, now)
         elseif s.mode == "draw" then
-            if s.drawing.path() then return s.captured,s.drawing.recognize(cfg.minSize) end
+            if s.drawing.path() then return s.captured,s.drawing.recognize(cfg.minSize, recognizeDrawing) end
             if s.captured then return true,"replay" end
         end
         return s.captured

@@ -111,9 +111,11 @@ hs.timer={
 }
 hs.application={applicationsForBundleID=function() return btt and {1} or {} end}
 GestureConfig.showTrail=false
+hs.settings={get=function() end, set=function() end, clear=function() end}
+hs.timer.absoluteTime=function() return base end
 btt=true
-require("input_gestures")
-assert(not listener.active)
+local gestures=require("input_gestures")
+assert(gestures.training and not listener.active)
 btt=false
 sync()
 assert(listener.active)
@@ -242,6 +244,7 @@ assert(click(1200,T.leftMouseDragged,0))
 consumed,events=click(1240,T.leftMouseUp,50)
 assert(consumed and isClose(events),"双指按出左键时也能绘图")
 touches(1260,frame("ended",2))
+assert(gestures.training.count("trackpad","close")>0 and gestures.training.count("mouse","close")>0)
 assert(not click(1300,T.leftMouseDown,100))
 touches(1310,frame("began",2),0)
 assert(click(1350,T.leftMouseDragged,0))

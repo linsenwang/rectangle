@@ -8,10 +8,11 @@ local function recordPress(at, duration, gap, source, result)
         at=at, duration=duration, gap=gap, source=source, result=result,
     }
 end
-local session = require("gesture_session").new(cfg, recordPress)
+local training = cfg.drawings and cfg.learning and require("gesture_training").new()
+local session = require("gesture_session").new(cfg, recordPress, training and training.recognize)
 local actions = require("gesture_actions")
 local trail = actions.trail()
-local M = {recentPresses=recentPresses}
+local M = {recentPresses=recentPresses, training=training}
 local event = hs.eventtap.event
 local T, P = event.types, event.properties
 local savedDown, sideDown
@@ -26,6 +27,7 @@ local function blocked(e)
 end
 
 local function reset()
+    if training then training.resetSession() end
     session.reset()
     trail.clear()
     savedDown, sideDown = nil, nil

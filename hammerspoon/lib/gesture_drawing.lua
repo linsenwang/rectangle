@@ -42,8 +42,10 @@ function M.new(start, frame)
         end
     end
 
-    local function recognize(minSize)
-        if path and #path <= maxPoints then return shapes.recognize(path, minSize) end
+    local function recognize(minSize, classifier)
+        if path and #path <= maxPoints then
+            return (classifier or shapes.recognize)(path,minSize,origins and "trackpad" or "mouse")
+        end
     end
     return {move=move, touch=touch, path=function() return path end, recognize=recognize}
 end

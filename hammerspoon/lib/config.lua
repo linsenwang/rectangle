@@ -33,6 +33,7 @@ GestureConfig = {
     joinSeconds = 0.10,      -- 仅轻触要求三指在此时间内落下
     tapMovement = 0.035,     -- 单指最大位移，按触控板宽高归一化
     drawings = true,
+    learning = true,         -- 右键和双指绘图分别学习，仅保存在本机
     drawButton = 1,          -- 1 右键，2 中键，3 后退侧键
     minSize = 30,            -- 轨迹最小跨度（屏幕点）
     showTrail = true,
