@@ -99,6 +99,16 @@ hs.canvas = {
 dofile("lib/shortcuts.lua")
 dofile("lib/auto_policy.lua")
 dofile("lib/window_actions.lua")
+local remote = {name=function() return "Remote" end}
+local editor = {name=function() return "Editor" end}
+local front, switched = editor
+hs.application.frontmostApplication = function() return front end
+hs.application.watcher = {activated=1, new=function(fn)
+    switched = function(app) front = app fn(app:name(), 1, app) end
+    return {start=noop, stop=noop}
+end}
+AppExclusionsConfig = {apps={}}
+require("app_exclusions")
 dofile("lib/mouse_snap.lua")
 dofile("lib/window_profile.lua")
 local p = WindowProfile
@@ -291,6 +301,30 @@ assert(a.bounds.x == 2040 and a.bounds.w == 1540 and a.bounds.h == 940)
 displayMargins.External = nil
 hs.screen.allScreens = function() return {screen} end
 
+-- 吸附预览、松手后排队的写入都要随前台排除状态取消。
+AppExclusionsConfig.apps = {Remote=true}
+AppExclusions.refresh()
+beginDrag()
+moveTo(2,320)
+assert(preview and poll.at)
+switched(remote)
+assert(not preview and not poll.at)
+button(false,2,320)
+button(true,100,10)
+assert(not poll.at)
+button(false,100,10)
+switched(editor)
+beginDrag()
+moveTo(2,320)
+button(false,2,320)
+advance(0.01)
+switched(remote)
+switched(editor)
+advance(0.2)
+assert(a.bounds.w == 800, "快速切回也不能补写旧吸附")
+AppExclusionsConfig.apps = {}
+AppExclusions.refresh()
+
 a.bounds = rect(0,0,986,1200)
 p.userChanged(a)
 button(true,200,10)
@@ -318,4 +352,35 @@ p.reapplyAll()
 assert(hidden == 1 and EdgeDock.slots[2].mode.type == 'left-half')
 subs.destroyed(c)
 assert(not p.tags[3] and not p.snapshots[3])
+-- 有历史记录时，60 秒兜底扫描与过期历史清理共用同一份窗口列表。
+EdgeDock = nil
+local scans = 0
+hs.window.allWindows = function() scans = scans + 1 return {a,b} end
+windowHistory[1], windowHistory[3] = a.bounds, c.bounds
+advance(60)
+assert(scans == 1 and windowHistory[1] and not windowHistory[3])
+
+-- 自动重排避开后台排除窗口，进入排除应用时取消旧校验及重排，快捷键仍可用。
+AppExclusionsConfig.apps = {Remote={reflow=true}}
+AppExclusions.refresh()
+a.application = function() return remote end
+b.application = function() return editor end
+a.bounds, b.bounds = rect(30,30,600,400), rect(40,40,600,400)
+p.tags[1], p.tags[2] = {type="maximized"}, {type="maximized"}
+p.snapshots[1], p.snapshots[2] = nil, nil
+assert(p.reapplyAll() == 1 and a.bounds.w == 600 and b.bounds.w == 2000)
+EdgeDock = {slots = {[1]={win=a, winId=1, originalFrame=a.bounds}}}
+assert(not p.applyDocked(EdgeDock.slots[1], 1))
+EdgeDock.slots = {}
+b.bounds = rect(40,40,600,400)
+p.scheduleReapply(0.1)
+switched(remote)
+assert(not p.pending and not p.reapplyTimer.at)
+local beforeScans = scans
+p.scheduleReapply(0.1)
+assert(not p.pending and p.reapplyAll() == 0 and scans == beforeScans)
+assert(p.apply(a, {type="maximized"}) and a.bounds.w == 2000)
+switched(editor)
+advance(0.5)
+assert(b.bounds.w == 600 and scans == beforeScans)
 print("window_profile OK")

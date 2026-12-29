@@ -24,9 +24,17 @@ M.async = async
 -- 创建、启动、超时和退出共用一次性回调，避免调用者永久停留在 busy 状态。
 function async.run(path, args, cb, timeout)
     local task, watchdog, finished
+    -- 仅使用静态模块标识和工具名，绝不记录参数、脚本正文或完整路径。
+    local token
+    if Performance and Performance.isEnabled() then
+        local source = debug.getinfo(2, "S")
+        local module = source and source.source:match("/lib/([%w_]+)%.lua$") or "async"
+        token = Performance.taskStarted(module .. " · " .. (path:match("([^/]+)$") or "task"))
+    end
     local function finish(code, out, err)
         if finished then return end
         finished = true
+        if token then Performance.taskFinished(token, code == 0) end
         if task then tasks[task] = nil end
         async.cancel(watchdog)
         -- 主动释放回调闭包中的原生对象，避免积压到下次重载。
@@ -104,33 +112,55 @@ end
 local LID_CACHE_SECONDS = 1
 local lidClosedCache, lidCheckedAt
 
--- 合盖状态：读 ioreg 的 AppleClamshellState（无需 sudo）
-function M.lidClosed()
-    local now = hs.timer.secondsSinceEpoch()
-    if lidClosedCache ~= nil and now - lidCheckedAt < LID_CACHE_SECONDS then
-        return lidClosedCache
+local function cachedLid()
+    if lidCheckedAt then
+        local age = hs.timer.secondsSinceEpoch() - lidCheckedAt
+        if age >= 0 and age < LID_CACHE_SECONDS then return lidClosedCache end
     end
+end
 
-    local out = hs.execute("ioreg -r -k AppleClamshellState -d 4 2>/dev/null") or ""
+local function rememberLid(out)
     lidClosedCache = out:match('"AppleClamshellState"%s*=%s*(%a+)') == "Yes"
-    lidCheckedAt = now
+    lidCheckedAt = hs.timer.secondsSinceEpoch()
     return lidClosedCache
 end
 
-function M.snapshot()
-    local screens = hs.screen.allScreens()
-    local builtinPresent = false
-    for _, screen in ipairs(screens) do
-        if M.isBuiltinScreen(screen) then
-            builtinPresent = true
-            break
-        end
-    end
+-- 保留控制台同步接口。-k 已定位包含该属性的节点，无需读取子树。
+function M.lidClosed()
+    local cached = cachedLid()
+    if cached ~= nil then return cached end
+    return rememberLid(hs.execute("/usr/sbin/ioreg -r -k AppleClamshellState -d 1 2>/dev/null") or "")
+end
 
-    return {
-        external = #screens > 1 or (#screens == 1 and not builtinPresent),
-        lidClosed = M.lidClosed(),
-    }
+function M.snapshot()
+    return {external = M.hasExternalScreen(), lidClosed = M.lidClosed()}
+end
+
+-- 电池和 Night Shift 经常由同一屏幕事件触发，共享正在进行的查询。
+local waiting
+function M.snapshotAsync(callback)
+    if waiting then
+        waiting[#waiting + 1] = callback
+        return
+    end
+    -- 两项策略只关心合盖外接模式。无外接屏时不用查合盖，也不污染真实状态缓存。
+    local external = M.hasExternalScreen()
+    local cached = cachedLid()
+    if not external or cached ~= nil then
+        callback({external = external, lidClosed = external and cached})
+        return
+    end
+    waiting = {callback}
+    async.run("/usr/sbin/ioreg", {"-r", "-k", "AppleClamshellState", "-d", "1"}, function(code, out)
+        local callbacks = waiting
+        waiting = nil
+        local closed = rememberLid(code == 0 and out or "")
+        local external = M.hasExternalScreen()
+        for _, fn in ipairs(callbacks) do
+            local ok, err = xpcall(fn, debug.traceback, {external = external, lidClosed = closed})
+            if not ok then print("[AutoPolicy] " .. tostring(err)) end
+        end
+    end, 5)
 end
 
 -- ============================================
@@ -143,6 +173,7 @@ end
 --   poll        可选，额外兜底轮询间隔（秒）
 --   watch       可选，function(policy)，注册其它事件源
 --   onStop      可选，释放 watch 注册的监听器和策略私有资源
+--   onManual    可选，进入手动模式时取消尚未完成的自动调整
 --   watchScreens / watchWake  设为 false 可关闭对应事件源
 --   onLoad      设为 false 可跳过启动时执行
 -- ============================================
@@ -161,8 +192,48 @@ function M.new(spec)
     return self
 end
 
+-- 菜单栏显隐、分辨率和屏幕排列均可能触发 screen.watcher。
+-- 手动模式只比较显示器集合。唤醒期间暂时读不到屏幕时保留原状态。
+local function displaySet()
+    local ids = {}
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local id = screen.getUUID and screen:getUUID() or (screen.id and screen:id())
+        if not id and screen.name then id = screen:name() end
+        if not id then return nil end
+        ids[#ids + 1] = tostring(id)
+    end
+    if #ids == 0 then return nil end
+    table.sort(ids)
+    return table.concat(ids, ",")
+end
+
+function Policy:isManual()
+    return self.manual == true
+end
+
+function Policy:setManual(enabled)
+    enabled = enabled == true
+    if enabled == self:isManual() then return enabled end
+    self.manual = enabled
+    self.manualScreens = enabled and displaySet() or nil
+    if enabled then
+        if self.onManual then self:onManual() end
+    elseif not self.pendingReason and not self.wakeTimer then
+        self:refresh("恢复自动")
+    end
+    return enabled
+end
+
 function Policy:refresh(reason)
     if not self.started or not self.apply then return end
+    if self.manual then
+        if self.pendingReason or self.wakeTimer then return end
+        local screens = displaySet()
+        if not screens then return end
+        self.manualScreens = self.manualScreens or screens
+        if screens == self.manualScreens then return end
+        self.manual, self.manualScreens = false, nil
+    end
     self:apply(reason or "手动刷新")
 end
 

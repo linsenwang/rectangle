@@ -16,6 +16,7 @@ local M = {recentPresses=recentPresses, training=training}
 local event = hs.eventtap.event
 local T, P = event.types, event.properties
 local savedDown, sideDown
+local paused = false
 
 local function bttRunning()
     return cfg.deferToBTT and #hs.application.applicationsForBundleID("com.hegenberg.BetterTouchTool") > 0
@@ -44,15 +45,18 @@ local buttons = {
 }
 
 local function handle(e)
-    local kind, now = e:getType(), e:timestamp()/1e9
+    if paused then return false end
+    local kind = e:getType()
+    if kind == T.scrollWheel then return session.scroll() end
+    local now = e:timestamp()/1e9
     local consume, action
     if kind == T.gesture then
         local touches = e:getTouches()
         if not touches or #touches == 0 then return false end
+        -- 未按下且禁用轻触时只需更新触点，跳过鼠标按键、修饰键和绘图查询。
+        if not session.needsTouchState() then return session.touches(touches, now) end
         local held = e:getButtonState(0) and 0 or (e:getButtonState(1) and 1 or nil)
         consume, action = session.touches(touches, now, held, blocked(e))
-    elseif kind == T.scrollWheel then
-        return session.scroll()
     else
         if e:getProperty(P.eventSourceUserData) == actions.replayTag then return false end
         local phase = phases[kind]
@@ -88,7 +92,8 @@ M.listener = hs.eventtap.new({
 }, handle)
 
 local function sync()
-    if bttRunning() then
+    paused = (AppExclusions and AppExclusions.frontmost("gestures")) or bttRunning()
+    if paused then
         if M.listener:isEnabled() then
             M.listener:stop()
             reset()
@@ -98,10 +103,13 @@ local function sync()
     end
 end
 
+local unsubscribe = AppExclusions and AppExclusions.onChange("gestures", sync)
 -- BTT 是菜单栏应用，后台启动时不一定发出 application.watcher 通知。
 -- 定时查询也覆盖登录、唤醒和重启。动作发出前另查一次，封住切换间隙。
 if cfg.deferToBTT then M.monitor = hs.timer.doEvery(0.5, sync) end
 function M.stop()
+    paused = true
+    if unsubscribe then unsubscribe() end
     if M.monitor then M.monitor:stop() end
     M.listener:stop()
     reset()

@@ -5,6 +5,10 @@ local actions = {"close","cmdClick","switch","d","z"}
 local limit = 50
 local difference = shapes.difference
 
+-- 样本入库后路径不再改变。仅在满额时缓存库内两两距离，替换掉的样本可随 GC 回收。
+local weakKeys = {__mode="k"}
+local distances = setmetatable({}, weakKeys)
+
 local function valid(t,key)
     if type(t)~="table" or type(t.path)~="table" or #t.path~=shapes.samples then return false end
     if key=="d" or key=="z" then
@@ -34,8 +38,17 @@ local function insert(list, sample)
     if #list==limit then
         local remove
         for i=1,#list-1 do
+            local row=distances[list[i]]
+            if not row then
+                row=setmetatable({},weakKeys)
+                distances[list[i]]=row
+            end
             for j=i+1,#list do
-                local d=difference(list[i],list[j])
+                local d=row[list[j]]
+                if not d then
+                    d=difference(list[i],list[j])
+                    row[list[j]]=d
+                end
                 if d<nearest then nearest,remove=d,i end
             end
         end
@@ -140,14 +153,33 @@ function M.new(read,write)
     local function resetSession()
         previous,candidates=nil,{}
     end
-    local function clear()
-        resetSession()
-        for source,lists in pairs(store) do
-            for key in pairs(lists) do
-                lists[key]={}
-                write(source,key,nil)
+    local function clear(...)
+        -- 显式传入 nil 也视为错误，避免设备或动作名缺失时扩大清除范围。
+        local n=select("#",...)
+        local source,key=...
+        if n>2 then return false,"只接受设备和动作两个参数" end
+        if n>=1 and not store[source] then return false,"未知手势设备" end
+        if n==2 and not store[source][key] then return false,"未知手势动作" end
+        local function selected(s,k)
+            return (not source or s==source) and (not key or k==key)
+        end
+        -- 一次漏识别可能同时提供多个动作的特征，保留未清除的重试证据。
+        if previous and (not source or previous.source==source) then
+            if key then previous.features[key]=nil else previous=nil end
+        end
+        for i=#candidates,1,-1 do
+            local c=candidates[i]
+            if selected(c.source,c.key) then table.remove(candidates,i) end
+        end
+        for s,lists in pairs(store) do
+            for k in pairs(lists) do
+                if selected(s,k) then
+                    lists[k]={}
+                    write(s,k,nil)
+                end
             end
         end
+        return true
     end
     local function count(source,key) return #store[source][key] end
     return {recognize=recognize,resetSession=resetSession,clear=clear,count=count}

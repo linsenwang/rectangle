@@ -30,6 +30,8 @@ local cachedAppearance = nil
 
 local function detectAppearance()
     local ok, style = pcall(hs.host.interfaceStyle)
+    -- macOS 默认浅色时返回 nil，只有 API 不可用或返回未知值时才需要 defaults。
+    if ok and style == nil then return "light" end
     if ok and type(style) == "string" then
         style = string.lower(style)
         if style == "light" or style == "dark" then

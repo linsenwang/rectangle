@@ -54,8 +54,15 @@ local async = AutoPolicy.async
 local retries = {}  -- 窗口重排校验，手动布局或窗口销毁时撤销
 
 local function cancelRetry(id)
-    async.cancel(retries[id])
+    local retry = retries[id]
+    if not retry then return end
+    async.cancel(retry.timer)
     retries[id] = nil
+end
+
+local function reflowPaused(win)
+    return AppExclusions and (AppExclusions.frontmost("reflow")
+        or (win and AppExclusions.window(win, "reflow")))
 end
 
 local function protect(id, deadline)
@@ -223,11 +230,11 @@ function WindowProfile.resolveDockLayout(win, frame, screen)
 end
 
 -- 记录窗口当前的屏幕与几何，作为「自由」重排和「屏幕是否变化」判断的依据
-local function snapshot(win, manual)
+local function snapshot(win, manual, frame)
     local id = win:id()
     local screen = win:screen()
     if not id or not screen then return end
-    local frame = win:frame()
+    frame = frame or win:frame()
     local max = screen:frame()
     if not frame or not max then return end
     local previous = WindowProfile.snapshots[id]
@@ -237,7 +244,7 @@ local function snapshot(win, manual)
         manual = manual or (previous and previous.manual
             and sameRect(previous.screen, max) and sameRect(previous.frame, frame)),
     }
-    return true
+    return screen
 end
 
 -- 槽位窗口的布局属性：优先用「停靠瞬间」记录在槽位上的属性；
@@ -252,7 +259,7 @@ local function recordDocked(slot, slotIndex, explicit)
         -- 坐标不在任何屏幕上（历史状态里存过屏幕外的隐藏位置）→ 先按当前屏幕修好再推断
         slotIndex = slotIndex or slotIndexOf(slot)
         if slotIndex and WindowProfile.applyDocked then
-            WindowProfile.applyDocked(slot, slotIndex)
+            WindowProfile.applyDocked(slot, slotIndex, explicit)
             frame = slot.originalFrame
             screen = screenForRect(frame)
         end
@@ -298,15 +305,11 @@ local function recordDocked(slot, slotIndex, explicit)
     slot.mode = mode
 end
 
--- 记录窗口当前的布局属性（几何形状 → 属性）
-local function record(win, explicit)
+-- 非槽位窗口只读一次屏幕和位置。换屏保护期仍更新快照，不改属性。
+local function record(win, screen, explicit)
+    if not screen then return end
     local id = win:id()
     if not id or (not explicit and WindowProfile.tags[id] and taggingSuppressed(id)) then return end
-    local slot, slotIndex = dockSlotOf(win)
-    if slot then
-        recordDocked(slot, slotIndex, explicit)
-        return
-    end
 
     local snap = WindowProfile.snapshots[id]
     if not snap then return end
@@ -321,7 +324,7 @@ local function record(win, explicit)
         return
     end
 
-    local detected = detectLayoutModeForFrame(frame, max, win) or freeMode(frame, max)
+    local detected = detectLayoutModeForFrame(frame, max, win, screen) or freeMode(frame, max)
     if not explicit and WindowProfile.isImplausibleMode(detected) and WindowProfile.isTrustedMode(existing) then
         -- 应用启动/恢复过程中的临时小几何，不要覆盖上一次可信的 mode
         return
@@ -350,9 +353,8 @@ local function flush()
                     recordDocked(slot)
                 end
             else
-                if snapshot(win) and not item.snapshotOnly then
-                    record(win)
-                end
+                local screen = snapshot(win)
+                if not item.snapshotOnly then record(win, screen) end
             end
         end
     end
@@ -385,14 +387,14 @@ end
 
 -- 快捷键或拖动结束后立即采用用户选择。只撤销该窗口的校验，不解除其他窗口
 -- 的过渡保护；稍后到达的系统 AX 通知依然不能把临时尺寸当成属性。
-function WindowProfile.userChanged(win)
+function WindowProfile.userChanged(win, currentFrame)
     if not isManaged(win) then return end
     local id = win:id()
     if not id or id <= 0 then return end
     cancelRetry(id)
     WindowProfile.dirty[id] = nil
     if dockSlotOf(win) then return end
-    if snapshot(win, true) then record(win, true) end
+    record(win, snapshot(win, true, currentFrame), true)
 end
 
 -- 获取窗口的布局属性
@@ -404,9 +406,10 @@ end
 
 -- 在窗口当前所在的屏幕上按属性重排
 -- @param mode 指定属性（可选，缺省用记录的属性；都没有则按上次记录的屏幕比例重排）
--- @param skipDocked 批量处理时槽位单独重排
+-- @param automatic 自动批量重排时检查应用排除名单，槽位另外处理。跨屏快捷键不受影响。
 -- @return 是否调整过该窗口
-function WindowProfile.apply(win, mode, skipDocked)
+function WindowProfile.apply(win, mode, automatic)
+    if automatic and reflowPaused(win) then return false end
     if not isManaged(win) or dragging(win) then return false end
     local id = win:id()
     if not id then return false end
@@ -414,8 +417,8 @@ function WindowProfile.apply(win, mode, skipDocked)
     -- 槽位窗口不能直接按属性摆放（会把它从屏幕外拉回来），改走槽位修正
     local slot, slotIndex = dockSlotOf(win)
     if slot then
-        if skipDocked then return false end
-        return WindowProfile.applyDocked(slot, slotIndex)
+        if automatic then return false end
+        return WindowProfile.applyDocked(slot, slotIndex, true)
     end
 
     local screen = win:screen()
@@ -447,8 +450,12 @@ function WindowProfile.apply(win, mode, skipDocked)
 
     -- 回读校验：应用/系统可能钳住尺寸（最小/最大尺寸限制），只写一次就当作完成会让
     -- 「按属性重排」静默失效。隔一小会儿确认一次，还是不对就补写一次（只重试一次，不循环）
-    retries[id] = async.after(0.2, function()
+    local retry = {automatic = automatic}
+    retries[id] = retry
+    retry.timer = async.after(0.2, function()
+        if retries[id] ~= retry then return end
         retries[id] = nil
+        if automatic and reflowPaused(win) then return end
         if not isManaged(win) or win:id() ~= id or dockSlotOf(win) or dragging(win) then return end
         local s = win:screen()
         if not s or matchesMode(win, mode, s) then return end
@@ -462,9 +469,10 @@ end
 -- 1. 按布局属性重算「从 Dock 恢复时用的 frame」（槽位的 originalFrame）
 -- 2. 把藏在屏幕外的位置重新落到当前屏幕的右下角（否则屏幕排布变化后可能露在屏幕里）
 -- @return 是否更新过槽位
-function WindowProfile.applyDocked(slot, slotIndex)
+function WindowProfile.applyDocked(slot, slotIndex, manual)
     local win = slotWindow(slot)
     if not win or not slot.originalFrame then return false end
+    if not manual and reflowPaused(win) then return false end
     local id = win:id()
     if not id then return false end
 
@@ -549,6 +557,10 @@ end
 
 -- 按布局属性重排所有窗口
 function WindowProfile.reapplyAll()
+    if reflowPaused() then
+        WindowProfile.pending = false
+        return 0
+    end
     local count = 0
     for _, win in ipairs(hs.window.allWindows()) do
         local ok, applied = pcall(WindowProfile.apply, win, nil, true)
@@ -578,6 +590,7 @@ end
 -- 安排一次按属性重排（显示器变化后调用，去抖）
 -- 同时压制这一段（含重排之后一小段）的属性记录：系统搬窗口产生的残留几何不算属性
 function WindowProfile.scheduleReapply(delay)
+    if reflowPaused() then return end
     local wait = delay or WindowProfile.reapplyDelay
     WindowProfile.pending = true
     WindowProfile.suppressRecording(wait + WindowProfile.settleExtra)
@@ -594,12 +607,12 @@ function WindowProfile.suppressRecording(seconds)
 end
 
 -- 全量记录一遍（启动时和兜底轮询用）
-function WindowProfile.recordAll()
+function WindowProfile.recordAll(windows)
     local count = 0
-    for _, win in ipairs(hs.window.allWindows()) do
+    for _, win in ipairs(windows or hs.window.allWindows()) do
         if isManaged(win) and not dragging(win) then
-            if not dockSlotOf(win) and snapshot(win) then
-                record(win)
+            if not dockSlotOf(win) then
+                record(win, snapshot(win))
             end
             count = count + 1
         end
@@ -719,11 +732,11 @@ Shortcuts.bind("free", function()
     if current and current.pinned then
         WindowProfile.tags[id] = nil
         if slot then
-            slot.mode = nil   -- 丢掉槽位上的旧属性，下面 record 会按停靠前 frame 重新识别
-            record(win, true)
+            slot.mode = nil
+            recordDocked(slot, nil, true)
             slot.mode = WindowProfile.tags[id]
-        elseif snapshot(win) then
-            record(win, true)
+        else
+            record(win, snapshot(win), true)
         end
         Feedback.show("✅", "自动识别 " .. WindowProfile.describe(WindowProfile.tags[id]), { timeout = 1.5 })
     else
@@ -742,10 +755,26 @@ end)
 -- 初始化
 -- ============================================
 
+local function timed(name, fn, ...)
+    if Performance then return Performance.measure("event", name, fn, ...) end
+    return fn(...)
+end
+
 function WindowProfile.init()
     WindowProfile.reapplyTimer = hs.timer.delayed.new(WindowProfile.reapplyDelay, function()
-        WindowProfile.reapplyAll()
+        timed("window_profile.reapplyAll", WindowProfile.reapplyAll)
     end)
+    if AppExclusions then
+        AppExclusions.onChange("reflow", function(paused)
+            if not paused then return end
+            WindowProfile.reapplyTimer:stop()
+            WindowProfile.pending = false
+            -- 即使迅速退出排除应用，也不补跑旧的自动任务；保留手动跨屏操作。
+            for id, retry in pairs(retries) do
+                if retry.automatic then cancelRetry(id) end
+            end
+        end)
+    end
 
     -- 显示器配置变化（插拔、改分辨率）→ 等系统搬完窗口，再按属性重排
     WindowProfile.screenWatcher = hs.screen.watcher.new(function()
@@ -785,16 +814,20 @@ function WindowProfile.init()
         WindowProfile.tags[id] = nil
     end)
 
-    -- 兜底：每 60 秒全量记录一次，防止漏掉 AX 事件
+    -- 与历史清理共用本轮窗口列表，不跨事件缓存可能失效的 AX 对象。
     WindowProfile.recordTimer = async.every(60, function()
-        if not WindowProfile.pending then
-            WindowProfile.recordAll()
-        end
+        local windows = not WindowProfile.pending and hs.window.allWindows() or nil
+        if cleanupWindowState then cleanupWindowState(windows) end
+        if windows then timed("window_profile.recordAll", WindowProfile.recordAll, windows) end
     end)
+    if windowStateCleanupTimer then
+        windowStateCleanupTimer:stop()
+        windowStateCleanupTimer = nil
+    end
 
     -- 启动时等窗口稳定后记录一遍（保留引用，否则可能被 GC 回收）
     WindowProfile.startupRecordTimer = async.after(2, function()
-        local count = WindowProfile.recordAll()
+        local count = timed("window_profile.recordAll", WindowProfile.recordAll)
         WindowProfile.initialRecorded = now()
         log("已记录 %d 个窗口的布局属性", count)
     end)

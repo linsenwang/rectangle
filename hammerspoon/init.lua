@@ -13,10 +13,9 @@ pcall(function() require("hs.ipc") end)
 hs.console.maxOutputHistory(10000)
 
 -- ============================================
--- 语法预检：用当前 Lua 解析所有配置文件，有错就弹窗给出 文件:行号
+-- 已由 require 解析的模块无需再次编译，加载完成后补查未启用的脚本。
 -- ============================================
 local Preflight = require("preflight")
-local problems = Preflight.check()
 local Feedback = require("feedback")
 local log = Feedback.logger("Config")
 local logScreen = Feedback.logger("ScreenInfo")
@@ -26,7 +25,9 @@ local loadFailures = {}
 
 -- 旧模块名复用同一份加载结果，控制台里的旧 require 不会重复注册快捷键或监听器。
 local function loadModule(name, previousName)
+    local started = PerformanceConfig and PerformanceConfig.enabled and hs.timer.absoluteTime()
     local ok, err = pcall(require, name)
+    if started and Performance then Performance.finish("module", name, started, ok) end
     if ok then
         if previousName then package.loaded[previousName] = package.loaded[name] end
         return
@@ -44,8 +45,12 @@ end
 
 -- 按依赖顺序加载模块
 loadModule("config")                                -- 用户配置
+loadModule("performance")                           -- 会话内性能统计
+loadModule("control_settings")                      -- 合并面板设置与固定规则
+loadModule("app_exclusions")                        -- 监听前台应用变化
 loadModule("window_geometry", "window_utils")       -- 边距计算、窗口调整和还原
 loadModule("window_focus")                          -- 前台窗口选择和微信主窗口识别
+loadModule("performance_hooks")                     -- 监测窗口查询
 loadModule("shortcuts")                             -- 快捷键定义、冲突检测和帮助内容
 loadModule("alert")                                 -- 统一弹窗（需早于其它模块加载）
 loadModule("auto_policy")                           -- 检测→调整类工具的公共骨架（屏幕/合盖快照、去抖调度）
@@ -74,6 +79,8 @@ loadModule("shortcut_help", "keybindings")          -- 按住快捷键显示帮�
 loadModule("screenshot_ocr", "ocr_shot")            -- 截图 OCR 成 Markdown(LaTeX) (⇧⌘3)
 loadModule("ordered_image_paste", "ordered_paste")  -- 剪贴板多图按顺序逐张粘贴 (⌃⌥⌘P)
 loadModule("keyboard_lock")                         -- 键盘锁：Ctrl+L 启停锁定
+
+loadModule("control_center")                        -- 控制面板与性能监控
 
 -- ============================================
 -- 屏幕信息查看（用于配置显示器边距）
@@ -107,6 +114,7 @@ if Shortcuts then Shortcuts.bind("info", showScreenInfo) end
 -- Window Context: 自动截屏 OCR 并维护窗口上下文记忆
 -- require("window_context")
 
+local problems = Preflight.checkUnloaded()
 for _, failure in ipairs(Shortcuts and Shortcuts.problems or {}) do
     problems[#problems + 1] = failure
 end
@@ -135,6 +143,6 @@ end
 -- ============================================
 
 if #problems == 0 then
-    notify("Rectangle 风格管理器已加载", "按住 ⌃⌥ / 查看快捷键")
+    notify("Rectangle 风格管理器已加载", "⌃⌥⌘ , 打开控制面板 · 按住 ⌃⌥ / 查看快捷键")
     log("配置已加载")
 end

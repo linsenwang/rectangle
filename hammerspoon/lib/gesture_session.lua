@@ -24,6 +24,10 @@ function M.new(cfg, onPress, recognizeDrawing)
         if active and active.mode == "draw" then return active.drawing.path() end
     end
 
+    local function needsTouchState()
+        return active ~= nil or cfg.threeFingerTap
+    end
+
     local function classify(button, frame)
         local n = frame and frame.count or 0
         if frame and (not frame.valid or n > 3) then return "pass" end
@@ -158,7 +162,8 @@ function M.new(cfg, onPress, recognizeDrawing)
         return false
     end
 
-    return {mouse=mouse, touches=touches, scroll=scroll, path=path, reset=reset}
+    return {mouse=mouse, touches=touches, scroll=scroll, path=path, reset=reset,
+        needsTouchState=needsTouchState}
 end
 
 return M

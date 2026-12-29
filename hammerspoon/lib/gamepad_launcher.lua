@@ -108,15 +108,14 @@ local function isGamepadName(name)
 end
 
 local function firstPad(devices)
-    local found = {}
+    local first
     for _, device in ipairs(devices) do
         if device.connected and isGamepadName(device.name) then
-            table.insert(found, { name = device.name, address = device.address })
+            if not first or device.name < first.name then first = device end
         end
     end
     -- 多只手柄同时连接时固定选一只，避免来回切换
-    table.sort(found, function(a, b) return a.name < b.name end)
-    return found[1]
+    if first then return {name = first.name, address = first.address} end
 end
 
 -- 查询当前已连接的手柄；cb(pad or nil, failed)
@@ -330,7 +329,9 @@ poll = function()
             or (state.pad and config.pollInterval or config.connectInterval)
         if failed then delay = config.pollInterval end
         if not failed and state.verifyAt then
-            delay = math.min(delay, math.max(0.2, (state.verifyAt - hs.timer.absoluteTime()) / 1e9))
+            -- pm2 尚未返回时无法复查 SDL，避免这段时间每 200 ms 启动一次 blueutil。
+            local minimum = state.pm2Busy and config.connectInterval or 0.2
+            delay = math.min(delay, math.max(minimum, (state.verifyAt - hs.timer.absoluteTime()) / 1e9))
         end
         if state.startPending then delay = config.connectInterval end
         if state.pollAgain then
@@ -350,13 +351,14 @@ local function watchHID()
     local source = config.ecosystem:gsub("[^/]+$", "engine/hid_watch.sh")
     if not hs.fs.attributes(source) then return end
     local task
-    local function changed(attached)
+    local function changed(attached, readyOnly)
         if M.refresh ~= poll then return end
         -- 系统休眠时可能错过断开。唤醒后同一手柄仍需检查 SDL 是否就绪。
         if attached and state.pad and waitingPid() then
             state.verifyAt = hs.timer.absoluteTime() + 2e9
         end
-        poll()
+        -- 就绪信号不代表插拔。加载时已发起查询，只需保留稍后的复核。
+        if not (readyOnly and config.checkOnLoad) then poll() end
         cancel(M._settleTimer)
         M._settleTimer = after(0.5, function()
             M._settleTimer = nil
@@ -371,12 +373,15 @@ local function watchHID()
         poll()
     end, function(_, out)
         if M.refresh ~= poll then return false end
-        if out and out:find("R", 1, true) then
+        local ready = out and out:find("R", 1, true)
+        if ready then
             state.watching = true
             log("已启用 HID 插拔监听")
-            changed()
-        elseif out and out:find("[+-]") then
-            changed(out:find("+", 1, true))
+        end
+        -- 同一个输出块可能同时带有就绪和插拔事件。
+        local deviceEvent = out and out:find("[+-]")
+        if ready or deviceEvent then
+            changed(out:find("+", 1, true), not deviceEvent)
         end
         return true
     end, {source, "--devices"})

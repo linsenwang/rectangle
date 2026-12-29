@@ -3,12 +3,14 @@ local M = {}
 local Feedback = require("feedback")
 local log = Feedback.logger("Preflight")
 
-function M.check()
-    local errors, files = {}, {"init.lua"}
+local function check(onlyUnloaded)
+    local errors, files = {}, {}
+    if not onlyUnloaded then files[1] = "init.lua" end
     local root = hs.configdir .. "/"
     local ok, err = pcall(function()
         for name in hs.fs.dir(root .. "lib") do
-            if name:match("%.lua$") then
+            local module = name:match("^(.+)%.lua$")
+            if module and not (onlyUnloaded and package.loaded[module]) then
                 files[#files + 1] = "lib/" .. name
             end
         end
@@ -23,6 +25,15 @@ function M.check()
         end
     end
     return errors
+end
+
+function M.checkUnloaded()
+    return check(true)
+end
+
+-- 重载前必须重新解析磁盘上的全部文件，即使当前进程已加载同名模块。
+function M.check()
+    return check(false)
 end
 
 -- 弹出错误详情（非空才弹），完整内容同时写进控制台

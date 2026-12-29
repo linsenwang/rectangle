@@ -24,8 +24,7 @@ function WindowTiling.isWindowInEdgeDock(win)
 end
 
 -- Chrome App / PWA（如 DeepSeek）的窗口标题为空，但它们是正常的标准窗口，不能被当成辅助窗口排除
-local function isChromeAppWindow(win)
-    local app = win:application()
+local function isChromeAppWindow(app)
     if not app then return false end
     local ok, bundleID = pcall(function() return app:bundleID() end)
     return ok and type(bundleID) == "string"
@@ -33,13 +32,16 @@ local function isChromeAppWindow(win)
 end
 
 -- 第二个返回值标记暂时不可平铺的窗口，以便保留它的撤销记录。
-local function eligibleFrame(win)
+local function eligibleFrame(win, app)
     if not win or not win:isStandard() or dockSlotOf(win) then return nil end
     if not win:isVisible() or win:isFullScreen() then return nil, true end
 
     -- 排除无标题窗口（很多辅助窗口没有标题）；Chrome App / PWA 是例外
     local title = win:title()
-    if (not title or title == "") and not isChromeAppWindow(win) then return nil end
+    if not title or title == "" then
+        app = app or win:application()
+        if not isChromeAppWindow(app) then return nil end
+    end
 
     -- 只保留真正的标准窗口，排除对话框等
     local subrole = win:subrole()
@@ -47,7 +49,7 @@ local function eligibleFrame(win)
 
     -- 排除极小窗口
     local frame = win:frame()
-    if frame and frame.w >= 50 and frame.h >= 50 then return frame end
+    if frame and frame.w >= 50 and frame.h >= 50 then return frame, false, app end
 end
 
 -- 循环切换平铺模式
@@ -77,8 +79,8 @@ end
 
 -- 获取平铺用的屏幕区域
 -- 返回：区域列表（每个区域包含 x, y, w, h, screen 对象）
-function WindowTiling.getTilingAreas()
-    local allScreens = hs.screen.allScreens()
+function WindowTiling.getTilingAreas(allScreens)
+    allScreens = allScreens or hs.screen.allScreens()
     local areas = {}
 
     for _, screen in ipairs(allScreens) do
@@ -221,17 +223,18 @@ function WindowTiling.layoutRects(count, area, spacing, alternate)
 end
 
 -- 先分组再统一计算，保证三种显示器模式使用相同的排序、间距和写入处理。
-local function groupsFor(windows, areas, mode, key)
+local function groupsFor(windows, screens, mode, key)
     if mode == "single" then
         local screen
         if key == DEV then
             screen = hs.mouse.getCurrentScreen()
             if not screen then return nil, "无法获取鼠标所在显示器" end
         else
-            screen = hs.screen.mainScreen() or areas[1].screen
+            screen = hs.screen.mainScreen() or screens[1]
         end
         return {{windows = windows, area = screen:frame()}}
     end
+    local areas = WindowTiling.getTilingAreas(screens)
     if mode == "perScreen" then
         return WindowTiling.groupWindowsByScreen(windows, areas)
     end
@@ -260,10 +263,10 @@ local function collect(candidates, previous, focusedId)
         local id = win:id()
         if id and id > 0 and not seen[id] then
             seen[id] = win
-            local frame, hidden = eligibleFrame(win)
+            local frame, hidden, app = eligibleFrame(win)
             local index = saved[id]
             local old = index and previous[index]
-            local app = frame and win:application()
+            app = app or (frame and win:application())
             if app then
                 local pid = app:pid()
                 if not old or old.pid ~= pid then
@@ -304,10 +307,10 @@ local function tileWindows(candidates, key, label, spacing)
     if #windows == 0 then return show("没有可平铺的窗口") end
     if #windows == 1 then return show("只有一个可见窗口，无需平铺") end
 
-    local areas = WindowTiling.getTilingAreas()
-    if #areas == 0 then return show("未找到显示器") end
-    local mode = #areas == 1 and "single" or config.mode
-    local groups, problem = groupsFor(windows, areas, mode, key)
+    local screens = hs.screen.allScreens()
+    if #screens == 0 then return show("未找到显示器") end
+    local mode = #screens == 1 and "single" or config.mode
+    local groups, problem = groupsFor(windows, screens, mode, key)
     if not groups then return show(problem) end
 
     local interval = config.repeatSeconds or 0
@@ -393,7 +396,7 @@ local function restore(key, label)
     for _, item in ipairs(original) do
         local win = byId[item.id]
         local app = win and win:application()
-        if app and app:pid() == item.pid and eligibleFrame(win) then
+        if app and app:pid() == item.pid and eligibleFrame(win, app) then
             if setWinFrame(win, item.frame) then
                 restored = restored + 1
             else

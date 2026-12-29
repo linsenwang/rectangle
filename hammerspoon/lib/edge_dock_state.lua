@@ -13,13 +13,19 @@ return function(EdgeDock)
         local state = {}
 
         -- 优先复用槽位的窗口对象，每次保存只查找一次失效窗口。
-        local windows = {}
+        local windows, standard = {}, {}
         local hasInvalidWindow = false
         for i = 1, EdgeDock.config.maxSlots do
             local slot = EdgeDock.slots[i]
             if slot then
                 if slot.winId and slot.winId > 0 then
-                    windows[i] = EdgeDock.isSlotWindowAlive(slot) and slot.win or hs.window.get(slot.winId)
+                    local alive, isStandard = EdgeDock.isSlotWindowAlive(slot)
+                    if alive then
+                        windows[i], standard[i] = slot.win, isStandard
+                    else
+                        local win = hs.window.get(slot.winId)
+                        windows[i], standard[i] = win, win and win:isStandard()
+                    end
                 end
                 if not windows[i] then
                     hasInvalidWindow = true
@@ -49,8 +55,8 @@ return function(EdgeDock)
             local winId = slot.winId        -- 默认使用已保存的 ID
 
             -- 如果 winId 获取失败，尝试通过应用名和标题重新查找
-            if (not win or not win:isStandard()) and slot.appName then
-                local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
+            if not standard[i] and slot.appName then
+                local app = EdgeDock.resolveApp(slot.appName, win and slot.winId, slot.winTitle)
                 if app then
                     local isWeChatApp = isWeChatAppName(slot.appName)
                     local isMainTitle = isWeChatMainWindowTitle(slot.winTitle)
@@ -79,7 +85,7 @@ return function(EdgeDock)
                 end
             end
 
-            if win and win:isStandard() then
+            if win and (standard[i] or win:isStandard()) then
                 local newWinId = win:id()
                 local newWinTitle = win:title()
                 -- 只有当新获取的 winId 有效时才更新（避免休眠时的异常状态覆盖正确状态）
@@ -392,7 +398,10 @@ return function(EdgeDock)
                 end
 
                 local app = EdgeDock.resolveApp(item.appName, item.winId, item.winTitle)
-                if not app then
+                if not app and not EdgeDock.autoReopenEnabled(item.appName) then
+                    logRestore("已关闭自动重开，跳过未运行的应用 " .. item.appName)
+                    processItem(idx + 1)
+                elseif not app then
                     -- 尝试启动应用
                     logRestore("尝试启动应用 " .. item.appName)
                     hs.application.launchOrFocus(item.appName)

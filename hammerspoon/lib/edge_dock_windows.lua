@@ -53,18 +53,20 @@ return function(EdgeDock)
         if not win or not win:isStandard() then return false end
 
         options = options or {}
+        local winId = win:id()
+        local replacing = {suppressRefresh = true, suppressSave = true}
 
         -- 如果窗口已经在其他槽位，先移除
         for i, slot in pairs(EdgeDock.slots) do
-            if slot and slot.winId == win:id() then
-                EdgeDock.undockWindow(i, false)
+            if slot and slot.winId == winId then
+                EdgeDock.undockWindow(i, false, replacing)
                 break
             end
         end
 
         -- 如果槽位被占用，恢复那个窗口
         if EdgeDock.slots[slotIndex] then
-            EdgeDock.undockWindow(slotIndex, false)
+            EdgeDock.undockWindow(slotIndex, false, replacing)
         end
 
         local app = win:application()
@@ -134,7 +136,7 @@ return function(EdgeDock)
 
         EdgeDock.setSlot(slotIndex, {
             win = win,
-            winId = win:id(),
+            winId = winId,
             winTitle = win:title() or "",  -- 保存窗口标题用于恢复时匹配
             originalFrame = frame,
             mode = layoutMode,  -- 布局属性（停靠时记录；屏幕变化后按它重算恢复目标，并随状态文件落盘）
@@ -183,7 +185,7 @@ return function(EdgeDock)
 
         -- 对于 WeChat 等应用，尝试通过标题再找找
         if not win and slot.appName and slot.winTitle and slot.winTitle ~= "" then
-            local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
+            local app = EdgeDock.resolveApp(slot.appName, nil, slot.winTitle)
             if not app then
                 local bundleID = EdgeDock.bundleMap[slot.appName]
                 if bundleID then
@@ -217,9 +219,9 @@ return function(EdgeDock)
     end
 
     -- 检查窗口是否处于居中状态
-    function EdgeDock.isWindowCentered(win, screen)
+    function EdgeDock.isWindowCentered(win, screen, currentFrame)
         if not win then return false end
-        local frame = win:frame()
+        local frame = currentFrame or win:frame()
         if not frame then return false end
 
         -- 计算可用区域（考虑边距）
@@ -240,7 +242,8 @@ return function(EdgeDock)
     -- 显示窗口（滑出到右边，保持大小，在槽位内垂直居中）
     function EdgeDock.peekWindow(slotIndex)
         local slot = EdgeDock.slots[slotIndex]
-        if not slot then return end
+        if not slot or slot.reopening then return end
+        EdgeDock.cancelPointerTimers(slot)
 
         -- 如果窗口已经显示且处于居中暂停状态，不再重新定位（避免鼠标跨屏幕时打断居中状态）
         if slot.isShowing and slot.centeredPaused then
@@ -250,10 +253,15 @@ return function(EdgeDock)
         -- 优先用缓存窗口对象（判活约 60 µs）；对象已失效时才做 hs.window.get(30-40 ms) 找回
         -- 直接用 slot.win 是不行的：窗口被关闭后对象还在，会被误当成窗口仍然存在
         local win
-        if EdgeDock.isSlotWindowAlive(slot) then
+        local alive, standard = EdgeDock.isSlotWindowAlive(slot)
+        if alive then
             win = slot.win
         else
             win = slot.winId and hs.window.get(slot.winId) or nil
+            if win then
+                local ok, isStandard = pcall(function() return win:isStandard() end)
+                standard = ok and isStandard
+            end
         end
 
         if not win then
@@ -269,10 +277,7 @@ return function(EdgeDock)
         end
 
         -- 非标准窗口可能是休眠/唤醒的临时状态，交给验证定时器处理
-        local okStd, standard = pcall(function() return win:isStandard() end)
-        if not okStd or not standard then
-            return
-        end
+        if not standard then return end
 
         -- 更新引用
         slot.win = win
@@ -290,9 +295,6 @@ return function(EdgeDock)
                 EdgeDock.cancelHide(otherSlot)
             end
         end
-
-        -- 取消当前槽位的隐藏计时器
-        EdgeDock.cancelHide(slot)
 
         if not slot.isShowing then
             -- 使用槽位绑定的屏幕，避免 hideTimer 异步触发时鼠标已切到另一块屏
@@ -334,7 +336,7 @@ return function(EdgeDock)
             win:focus()
             -- 稍微延迟再次确保置顶
             after(0.05, function()
-                if EdgeDock.slots[slotIndex] == slot and slot.isShowing and win:isStandard() then
+                if EdgeDock.slots[slotIndex] == slot and slot.win == win and slot.isShowing and win:isStandard() then
                     win:raise()
                     win:focus()
                 end
@@ -346,6 +348,7 @@ return function(EdgeDock)
     function EdgeDock.hideWindow(slotIndex)
         local slot = EdgeDock.slots[slotIndex]
         if not slot then return end
+        EdgeDock.cancelPointerTimers(slot)
 
         -- 尝试获取窗口对象
         local win = slot.win
@@ -419,25 +422,36 @@ return function(EdgeDock)
         end
     end
 
+    -- 启动扫描仅对靠近任意屏幕右边缘的候选窗口查询所属屏幕，跨屏时仍按实际归属确认。
+    local function nearRightEdge(frame, screen)
+        local dx = frame.x - (screen.x + screen.w)
+        return dx >= -50 and dx <= 100
+    end
+
+    local function possiblyHidden(frame)
+        if not frame then return false end
+        local screens = EdgeDock.screenCache
+        if not screens or #screens == 0 then return true end
+        for _, s in ipairs(screens) do
+            if nearRightEdge(frame, s.frame) then return true end
+        end
+        return false
+    end
+
     -- 恢复所有可能被之前脚本实例藏起来的窗口
     function EdgeDock.recoverHiddenWindows()
         for _, win in ipairs(hs.window.allWindows()) do
             if win:isStandard() then
                 local frame = win:frame()
-                local winScreen = win:screen()
+                local winScreen = possiblyHidden(frame) and win:screen()
                 local winScreenFrame = winScreen and winScreen:frame()
 
-                if winScreenFrame then
-                    local rightEdge = winScreenFrame.x + winScreenFrame.w
-                    -- 如果窗口在屏幕右侧外（被藏起来了），把它拉回来
-                    -- 扩大检测范围：从 rightEdge-50 到 rightEdge+100
-                    if frame.x >= rightEdge - 50 and frame.x <= rightEdge + 100 then
-                        -- 窗口被藏在右边，恢复到屏幕内（居中），保持原始尺寸
-                        local newX = winScreenFrame.x + (winScreenFrame.w - frame.w) / 2
-                        local newY = winScreenFrame.y + (winScreenFrame.h - frame.h) / 2
-                        setWinFrame(win, hs.geometry.rect(newX, newY, frame.w, frame.h))
-                        log("恢复窗口 " .. (win:application():name() or "Unknown"))
-                    end
+                if winScreenFrame and nearRightEdge(frame, winScreenFrame) then
+                    -- 窗口被藏在右边，恢复到屏幕内（居中），保持原始尺寸
+                    local newX = winScreenFrame.x + (winScreenFrame.w - frame.w) / 2
+                    local newY = winScreenFrame.y + (winScreenFrame.h - frame.h) / 2
+                    setWinFrame(win, hs.geometry.rect(newX, newY, frame.w, frame.h))
+                    log("恢复窗口 " .. (win:application():name() or "Unknown"))
                 end
             end
         end

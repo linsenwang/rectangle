@@ -140,6 +140,8 @@ local function finish(icon, message)
     local pasted = state.index - 1
     state.running = false
     restoreClipboard()
+    -- 释放本次粘贴的原图引用，取消或写入失败也要清理。
+    state.items, state.restore = nil, nil
     local result = string.format("%s %d 张", message, pasted)
     showAlert(icon, result, 2.2)
     log(result)
@@ -177,8 +179,6 @@ end
 -- 触发一次顺序粘贴；正在粘贴时再触发 = 取消
 function M.run()
     if state.running then
-        state.running = false
-        stopTimer()
         finish("⏹", "已取消，已粘贴")
         return
     end

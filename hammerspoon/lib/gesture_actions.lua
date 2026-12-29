@@ -38,13 +38,16 @@ end
 
 function M.trail()
     local canvas, frame, lastFrame, timeout
+    local path, coords
     local function clear()
         if timeout then timeout:stop() timeout=nil end
         if canvas then canvas:delete() canvas=nil end
-        lastFrame=nil
+        lastFrame, path, coords = nil, nil, nil
     end
     local function update(points, now)
         if not points then clear() return end
+        -- 轨迹只追加；同一次绘图从触点切到鼠标时，路径对象会改变。
+        if path == points and #coords == #points then return end
         if lastFrame and now-lastFrame < 1/60 then return end
         lastFrame=now
         if not canvas then
@@ -55,8 +58,11 @@ function M.trail()
             canvas:show()
             timeout=hs.timer.doAfter(5, clear)
         end
-        local coords = {}
-        for i,p in ipairs(points) do coords[i] = {x=p.x-frame.x, y=p.y-frame.y} end
+        if path ~= points then path, coords = points, {} end
+        for i=#coords+1,#points do
+            local p = points[i]
+            coords[i] = {x=p.x-frame.x, y=p.y-frame.y}
+        end
         canvas[1] = {
             type="segments", action="stroke", coordinates=coords,
             strokeWidth=3, strokeColor={red=0.12, green=0.54, blue=1, alpha=0.90},

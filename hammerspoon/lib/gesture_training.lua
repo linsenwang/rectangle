@@ -13,8 +13,9 @@ function M.new()
         dirty={}
     end
     local function save(source,key,list)
+        -- 清除时覆盖同一组的待写入样本，由 clear 立即落盘。
         dirty[name(source,key)]=list or false
-        if not timer then timer=hs.timer.doAfter(0.25,flush) end
+        if list and not timer then timer=hs.timer.doAfter(0.25,flush) end
     end
     local model=Learning.new(function(source,key) return hs.settings.get(name(source,key)) end,save)
     local function recognize(path,minSize,source)
@@ -24,9 +25,10 @@ function M.new()
         model.resetSession()
         flush()
     end
-    local function clear()
-        model.clear()
-        flush()
+    local function clear(...)
+        local ok,err=model.clear(...)
+        if not ok then return false,err end
+        return pcall(flush)
     end
     return {recognize=recognize,resetSession=resetSession,clear=clear,count=model.count}
 end

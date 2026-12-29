@@ -50,11 +50,16 @@ expect("系统管理", nil)
 
 local ac, installed, conflict, writeError, failRead = true, true, false
 local charging, timer, notices = false, nil, 0
-local promptValue, docked
+local promptValue, docked, delaySnapshot, pendingSnapshot
 local persisted, menu, count, firmware = nil, {}, 0, "79 80 2 25.0 -10"
+local tooltipWrites, conflictChecks, uidReads = 0, 0, 0
 local function chain(self) return self end
 menu.setMenu = chain
-function menu:setTooltip(text) self.tip = text; return self end
+function menu:setTooltip(text)
+    tooltipWrites = tooltipWrites + 1
+    self.tip = text
+    return self
+end
 function menu:setIcon(icon, template)
     assert(template and self.title == "")
     self.icon = icon
@@ -68,12 +73,15 @@ hs = {
     dialog = {textPrompt=function() return "保存", promptValue end},
     menubar = {new=function() return menu end},
     fs = {attributes=function(path)
-        if path == os.getenv("HOME") then return {uid=501} end
+        if path == os.getenv("HOME") then uidReads = uidReads + 1; return {uid=501} end
         if path:find("sudoers.d") and not installed then return nil end
         return {}
     end},
     settings = {get=function() return persisted end, set=function(_, v) persisted = v end},
-    application = {applicationsForBundleID=function() return conflict and {1} or {} end},
+    application = {applicationsForBundleID=function()
+        conflictChecks = conflictChecks + 1
+        return conflict and {1} or {}
+    end},
     battery = {
         percentage=function() return 80 end,
         _appleSmartBattery=function()
@@ -89,7 +97,14 @@ package.loaded.feedback = {logger=function() return function() end end, show=fun
     if opts and opts.channel == "battery" then notices = notices + 1 end
 end}
 AutoPolicy = {
-    snapshot=function() return {external=true, lidClosed=docked} end,
+    snapshotAsync=function(done)
+        if delaySnapshot then
+            assert(not pendingSnapshot)
+            pendingSnapshot = done
+        else
+            done({external=true, lidClosed=docked})
+        end
+    end,
     new=function(spec) spec.start=chain; spec.debounced=function(self) self:apply() end; return spec end,
     async={after=function(_, fn) fn() end,
     every=function(interval, fn)
@@ -129,6 +144,10 @@ local function action(prefix)
 end
 assert(count == 0 and menu.icon == "80" and persisted.low == 79)
 assert(menu.tip:find("充电上限 80%% · 恢复阈值 79%%"))
+local tips, checks = tooltipWrites, conflictChecks
+for _ = 1, 10 do m.policy:apply() end
+assert(tooltipWrites == tips and uidReads == 1, "状态未变时不应反复设置提示或读取账户 UID")
+assert(conflictChecks == checks + 20, "每轮只在策略和渲染前各检查一次冲突")
 local before = draws
 action("常规限充  ")[2].fn()
 assert(draws == before and menu.tip:find("恢复阈值 75%%"))
@@ -173,7 +192,14 @@ assert(count == 8 and menu.icon == "!")
 failRead, writeError, installed, ac, docked = false, nil, true, true, true
 m.refresh()
 promptValue = "70-75"
+delaySnapshot = true
 action("合盖外接")
+local prior = count
+m.policy:apply()
+assert(pendingSnapshot and count == prior and not persisted.dock)
+delaySnapshot = false
+pendingSnapshot({external=true, lidClosed=true})
+assert(count == prior + 1)
 assert(persisted.dock.high == 75 and menu.icon == "75")
 docked = false
 m.refresh()

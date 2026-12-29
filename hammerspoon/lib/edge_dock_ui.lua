@@ -198,9 +198,16 @@ return function(EdgeDock)
         return x, y, EdgeDock.config.barWidth, barHeight
     end
 
+    -- 避免在每次停靠、恢复时给所有 canvas 发相同的位置更新。
+    local function updateFrame(bar, x, y, w, h)
+        local f = bar.frame
+        if f.x == x and f.y == y and f.w == w and f.h == h then return end
+        bar.frame = {x = x, y = y, w = w, h = h}
+        bar.canvas:frame(bar.frame)
+    end
+
     -- 创建/刷新右侧遮罩条（2px宽，遮挡可能被推出的窗口边缘）
     function EdgeDock.refreshMask()
-        -- 如果配置为不显示，删除已有遮罩条并返回
         if EdgeDock.config.showMask == false then
             if EdgeDock.mask then
                 EdgeDock.mask:delete()
@@ -209,110 +216,65 @@ return function(EdgeDock)
             return
         end
 
-        if EdgeDock.mask then
-            EdgeDock.mask:delete()
-        end
-
-        -- 获取当前模式的颜色
-        local colors = EdgeDock.getCurrentColors()
-
+        local color = EdgeDock.getCurrentColors().mask
         local screen = EdgeDock.getCurrentScreen()
-        -- 2px宽，全屏高，放在最右侧
-        EdgeDock.mask = hs.canvas.new({x = screen.x + screen.w - 2, y = screen.y, w = 2, h = screen.h})
-        EdgeDock.mask:appendElements({
-            type = "rectangle",
-            action = "fill",
-            fillColor = colors.mask,
-        })
+        local frame = {x = screen.x + screen.w - 2, y = screen.y, w = 2, h = screen.h}
+        if EdgeDock.mask then
+            EdgeDock.mask:frame(frame)
+            EdgeDock.mask:elementAttribute(1, "fillColor", color)
+            return
+        end
+        EdgeDock.mask = hs.canvas.new(frame)
+        EdgeDock.mask:appendElements({type = "rectangle", action = "fill", fillColor = color})
         EdgeDock.mask:level(hs.canvas.windowLevels.overlay)
         EdgeDock.mask:show()
     end
 
-    -- 初始化 bars（一次性创建，后续只更新内容）
-    function EdgeDock.initBars()
-        -- 如果已经初始化过，先清理
+    function EdgeDock.clearBars()
         for _, bar in ipairs(EdgeDock.bars) do
             if bar.canvas then bar.canvas:delete() end
         end
         EdgeDock.bars = {}
-
-        -- 获取当前模式的颜色
-        local colors = EdgeDock.getCurrentColors()
-
-        -- 获取当前屏幕
-        local screen = EdgeDock.getCurrentScreen()
-        -- 记录小条所在的屏幕（数字 id，避免每个鼠标事件都拼字符串）
-        EdgeDock.currentBarScreenId = EdgeDock.getCurrentScreenObject():id()
-
-        -- 创建 bars（初始为空槽位样式）
-        for i = 1, EdgeDock.config.maxSlots do
-            local x, y, w, h = EdgeDock.getSlotPosition(i, screen)
-            local bar = hs.canvas.new({x = x, y = y, w = w, h = h})
-            bar:level(hs.canvas.windowLevels.popUpMenu)
-            -- 初始添加一个空槽位样式元素
-            bar:appendElements({
-                type = "rectangle",
-                action = "fill",
-                fillColor = colors.emptyBar,
-                roundedRectRadii = {xRadius = 4, yRadius = 4},
-            })
-            bar:show()
-            table.insert(EdgeDock.bars, {
-                canvas = bar,
-                slotIndex = i,
-            })
-        end
+        EdgeDock.currentBarScreenId = nil
     end
 
-    -- 刷新所有小条（复用 canvas，只更新位置和内容）
+    function EdgeDock.initBars()
+        EdgeDock.clearBars()
+        EdgeDock.refreshBars()
+    end
+
+    -- 每个小条只创建一个矩形，外观或占用变化时仅更新它的颜色。
     function EdgeDock.refreshBars()
-        -- 如果 bars 还没初始化，先初始化
-        if #EdgeDock.bars == 0 then
-            EdgeDock.initBars()
-            return
-        end
-
-        -- 获取当前模式的颜色
         local colors = EdgeDock.getCurrentColors()
-
-        -- 获取当前屏幕
-        local screen = EdgeDock.getCurrentScreen()
+        local current = EdgeDock.getCurrentScreenObject()
+        local screen = current:frame()
+        if #EdgeDock.bars == 0 then EdgeDock.currentBarScreenId = current:id() end
 
         for i = 1, EdgeDock.config.maxSlots do
-            local bar = EdgeDock.bars[i]
-            if not bar or not bar.canvas then goto continue end
-
-            -- 更新小条位置（支持多显示器切换）
             local x, y, w, h = EdgeDock.getSlotPosition(i, screen)
-            bar.canvas:frame({x = x, y = y, w = w, h = h})
-
             local slot = EdgeDock.slots[i]
-
-            -- 安全地移除旧内容（使用 pcall 避免索引越界错误）
-            pcall(function() bar.canvas:removeElement(1) end)
-
-            if slot then
-                -- 有窗口 - 应用图标颜色
-                local iconColor = EdgeDock.getAppIconColor(slot.appName) or {alpha = 0.85, red = 0.5, green = 0.5, blue = 0.5}
-                local brightColor = EdgeDock.brightenColor(iconColor, 1.25)
-
-                bar.canvas:appendElements({
+            -- 应用色按应用名和外观缓存。直接比较缓存引用，外观切换时缓存会失效。
+            local color = slot and EdgeDock.getAppIconColor(slot.appName) or colors.emptyBar
+            local bar = EdgeDock.bars[i]
+            if not bar then
+                local frame = {x = x, y = y, w = w, h = h}
+                local canvas = hs.canvas.new(frame)
+                canvas:level(hs.canvas.windowLevels.popUpMenu)
+                canvas:appendElements({
                     type = "rectangle",
                     action = "fill",
-                    fillColor = brightColor,
+                    fillColor = slot and EdgeDock.brightenColor(color, 1.25) or color,
                     roundedRectRadii = {xRadius = 4, yRadius = 4},
                 })
+                canvas:show()
+                EdgeDock.bars[i] = {canvas = canvas, slotIndex = i, frame = frame, color = color}
             else
-                -- 空槽位
-                bar.canvas:appendElements({
-                    type = "rectangle",
-                    action = "fill",
-                    fillColor = colors.emptyBar,
-                    roundedRectRadii = {xRadius = 4, yRadius = 4},
-                })
+                updateFrame(bar, x, y, w, h)
+                if bar.color ~= color then
+                    bar.canvas:elementAttribute(1, "fillColor", slot and EdgeDock.brightenColor(color, 1.25) or color)
+                    bar.color = color
+                end
             end
-
-            ::continue::
         end
     end
 end

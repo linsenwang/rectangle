@@ -271,7 +271,7 @@ end
 
 local function initDrag(point, now, down)
     local win, frame, origin = windowAtPoint(point, down)
-    if not win then return nil end
+    if not win or (AppExclusions and AppExclusions.window(win, "snap")) then return nil end
 
     local base = origin or frame
     local titleBarDrag = pointInFrame(down, base) and down.y - base.y <= TITLE_BAR_MAX
@@ -289,7 +289,6 @@ local function initDrag(point, now, down)
         moved = origin ~= nil,
         currentFrame = frame,
         frameTime = now,
-        screens = collectScreens(win),
         titleBarDrag = titleBarDrag,
     }
 end
@@ -310,6 +309,8 @@ end
 
 -- 预览与松手共用同一判定。贴顶拖不动时的标题栏例外只对顶部有效。
 local function resolveZone(st, point, now, finalFrame)
+    -- 小幅缩放和两帧间完成的普通拖选仅记录几何，不需要查询全部显示器。
+    st.screens = st.screens or collectScreens(st.win)
     local zone, entry = zoneAt(st, point)
     if not zone then return end
     if not st.moved or zone.isTop then
@@ -334,6 +335,7 @@ end
 local function afterDrag(delay, win, fn)
     local mode = WindowProfile and WindowProfile.getMode(win)
     pending[#pending + 1] = async.after(delay, function()
+        if AppExclusions and (AppExclusions.frontmost("snap") or AppExclusions.window(win, "snap")) then return end
         if not isEligible(win) then return end
         if WindowProfile and WindowProfile.getMode(win) ~= mode then return end
         fn()
@@ -344,8 +346,11 @@ local function applySnap(win, zone, entry)
     local target = layoutFrameFor(zone, entry.frame, win, entry.screen)
     if not target then return end
 
-    if not detectLayoutMode(win) then
-        saveWindowState(win)
+    local max, screen = getWinScreen(win)
+    local frame = win:frame()
+    if not frame then return end
+    if not detectLayoutModeForFrame(frame, max, win, screen) then
+        saveWindowState(win, frame)
     end
 
     setWinFrame(win, target, true)
@@ -392,7 +397,7 @@ local function finishDrag(st, point)
         local nearEdge = math.abs(point.x - frame.x) <= 10 or math.abs(point.x - frame.x - frame.w) <= 10
             or math.abs(point.y - frame.y) <= 10 or math.abs(point.y - frame.y - frame.h) <= 10
         if moved or resized or (changed and (st.titleBarDrag or nearEdge)) then
-            WindowProfile.userChanged(st.win)
+            WindowProfile.userChanged(st.win, frame)
         end
     end
     if st.invalid or resized or st.recordOnly then return end
@@ -470,6 +475,7 @@ function M.start()
     pollTimer = hs.timer.new(POLL_INTERVAL, poll)
     local types = hs.eventtap.event.types
     buttonTap = hs.eventtap.new({types.leftMouseDown, types.leftMouseUp}, function(event)
+        if AppExclusions and AppExclusions.frontmost("snap") then return false end
         if event:getType() == types.leftMouseDown then
             cancelPending()
             resetState()
@@ -502,6 +508,15 @@ function M.isDragging(win)
 end
 
 MouseSnap = M
+
+if AppExclusions then
+    AppExclusions.onChange("snap", function(paused)
+        if not paused then return end
+        if pollTimer then pollTimer:stop() end
+        cancelPending()
+        resetState()
+    end)
+end
 
 if cfg.enabled ~= false then
     M.start()

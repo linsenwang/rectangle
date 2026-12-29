@@ -23,7 +23,8 @@ local pressSeq = 0               -- 按键序号：松开时自增，用于丢�
 local udpClient = nil            -- 发送命令的 UDP socket
 local statusSocket = nil         -- 接收状态回传的 UDP socket
 local statusRetryTimer = nil     -- 状态端口绑定失败后的重试定时器
-local clientStarting = false     -- 是否已有启动流程在跑（避免并发拉起两个客户端）
+local clientStarting             -- 当前启动请求，停止后令旧回调失效
+local generation = 0             -- 停止监听后丢弃尚未返回的探测
 local startPoller = nil          -- 启动后轮询客户端是否就绪的定时器
 local remoteStarting = false     -- 是否已有远程启动流程在跑
 local remoteChecking = false     -- 是否正在探测远程端口
@@ -262,16 +263,20 @@ end
 
 -- 杀掉占着控制端口、但已经不再响应 PING 的旧客户端
 -- 只针对 core_client.py，避免误伤（Hammerspoon 自己也连着这个端口，lsof 会列出它）
-local function killStaleClient()
+local function killStaleClient(callback)
     local cmd = string.format(
         'for pid in $(/usr/sbin/lsof -nP -t -iUDP:%d 2>/dev/null); do '
         .. 'if /bin/ps -o command= -p "$pid" | /usr/bin/grep -q core_client; then '
         .. '/bin/kill -9 "$pid" && echo "killed $pid"; fi; done',
         M.config.port)
-    local output = hs.execute(cmd)
-    if output and output:find("killed") then
-        log("已清理失去响应的旧客户端 " .. output:gsub("%s+$", ""))
-    end
+    -- lsof 在进程多时可能耗时数百毫秒，不能在按键回调中同步等待。
+    async.run("/bin/sh", {"-c", cmd}, function(code, output, err)
+        if output:find("killed") then
+            log("已清理失去响应的旧客户端 " .. output:gsub("%s+$", ""))
+        end
+        if code == -1 then log("检查旧客户端失败 %s", err) end
+        callback(code ~= -1)
+    end, 8)
 end
 
 -- 拉起客户端（逐出到 launchd 名下，配置重载或 Hammerspoon 退出后仍然存活）
@@ -412,6 +417,43 @@ local function ensureRemoteServer(callback)
     end)
 end
 
+-- 每次只允许一个冷启动请求。停止监听时丢弃正在清理或等待 PONG 的旧结果。
+local function startClient()
+    local request = {}
+    clientStarting = request
+    showAlert("⏳", "正在启动录音客户端…", 2)
+    killStaleClient(function(ok)
+        if clientStarting ~= request then return end
+        if not ok then
+            clientStarting = nil
+            showAlert("❌", "检查录音客户端失败，请重试", 3)
+            return
+        end
+        spawnClient()
+        local deadline = os.time() + M.config.startTimeout
+        startPoller = hs.timer.doEvery(2, function()
+            checkClientReady(function(ok)
+                if clientStarting ~= request then return end
+                if ok then
+                    startPoller:stop()
+                    startPoller = nil
+                    clientStarting = nil
+                    showAlert("✅", "可以说话了", 2)
+                    log("客户端已就绪")
+                    -- 冷启动时也要等客户端 PONG 回来拿到真实地址后再探测远端
+                    ensureRemoteServer()
+                elseif os.time() > deadline then
+                    startPoller:stop()
+                    startPoller = nil
+                    clientStarting = nil
+                    showAlert("❌", "录音客户端启动超时", 3, "请查看客户端日志")
+                    log("客户端启动超时")
+                end
+            end)
+        end)
+    end)
+end
+
 -- 确保客户端在运行；未运行时自动拉起并轮询等待就绪
 -- onResult(ready, starting)：ready=现在就能收 START，starting=正在启动中
 local function ensureClientRunning(onResult)
@@ -425,7 +467,9 @@ local function ensureClientRunning(onResult)
         return
     end
 
+    local current = generation
     checkClientReady(function(ready)
+        if generation ~= current then return end
         if ready then
             report(true, false)
             return
@@ -439,34 +483,7 @@ local function ensureClientRunning(onResult)
             return
         end
 
-        clientStarting = true
-
-        -- 先清掉占着端口但不回 PING 的僵尸进程，否则新客户端绑不上 6018
-        showAlert("⏳", "正在启动录音客户端…", 2)
-        killStaleClient()
-        spawnClient()
-
-        local deadline = os.time() + M.config.startTimeout
-        startPoller = hs.timer.doEvery(2, function()
-            checkClientReady(function(ok)
-                if ok then
-                    startPoller:stop()
-                    startPoller = nil
-                    clientStarting = false
-                    showAlert("✅", "可以说话了", 2)
-                    log("客户端已就绪")
-                    -- 冷启动时也要等客户端 PONG 回来拿到真实地址后再探测远端
-                    ensureRemoteServer()
-                elseif os.time() > deadline then
-                    startPoller:stop()
-                    startPoller = nil
-                    clientStarting = false
-                    showAlert("❌", "录音客户端启动超时", 3, "请查看客户端日志")
-                    log("客户端启动超时")
-                end
-            end)
-        end)
-
+        startClient()
         report(false, true)
     end)
 end
@@ -656,6 +673,8 @@ function M.start()
 end
 
 function M.stop()
+    generation = generation + 1
+    clientStarting = nil
     if gesture then releaseDictate(gesture.source, true) end
     if M.mouseTap and M.mouseTap:isEnabled() then
         M.mouseTap:stop()
@@ -666,7 +685,6 @@ function M.stop()
     if startPoller then
         startPoller:stop()
         startPoller = nil
-        clientStarting = false
     end
     stopStatusListener()
     if udpClient then

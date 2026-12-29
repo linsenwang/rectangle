@@ -54,6 +54,7 @@ local function buildRules()
     for key, value in pairs(apps) do
         local rule = {
             key = key,
+            normalized = lower(key),
             idleSeconds = DEFAULT_IDLE_SECONDS,
             closeFullScreen = cfg().closeFullScreen == true,
         }
@@ -79,16 +80,23 @@ local function buildRules()
     table.sort(rules, function(a, b) return a.key < b.key end)
 end
 
-local function matchesApp(rule, app)
+-- 一个事件最多各读一次应用名和 bundle ID。过滤器只需要布尔值，首个匹配即可返回。
+local function matchApp(app, candidates, matches)
     if not app then return false end
-
     local okBundle, bundleID = pcall(function() return app:bundleID() end)
-    if okBundle and bundleID and lower(bundleID) == lower(rule.key) then
-        return true
+    local bundle = okBundle and bundleID and lower(bundleID)
+    local name
+    for _, rule in ipairs(candidates) do
+        if bundle ~= rule.normalized and name == nil then
+            local ok, value = pcall(function() return app:name() end)
+            name = ok and value and lower(value) or false
+        end
+        if bundle == rule.normalized or name == rule.normalized then
+            if not matches then return true end
+            matches[#matches + 1] = rule
+        end
     end
-
-    local okName, name = pcall(function() return app:name() end)
-    return okName and name and lower(name) == lower(rule.key)
+    return false
 end
 
 -- 应用名 / bundle ID 都支持；返回匹配到的应用对象
@@ -99,19 +107,16 @@ local function findApp(rule)
     -- 大小写不一致的 bundle ID 等情况下，退回到运行中的应用里逐个匹配
     local okApps, apps = pcall(function() return hs.application.runningApplications() end)
     if not okApps then return nil end
+    local candidates = {rule}
     for _, candidate in ipairs(apps) do
-        if matchesApp(rule, candidate) then return candidate end
+        if matchApp(candidate, candidates) then return candidate end
     end
     return nil
 end
 
 local function matchingRules(app)
     local matched = {}
-    for _, rule in ipairs(rules) do
-        if matchesApp(rule, app) then
-            table.insert(matched, rule)
-        end
-    end
+    matchApp(app, rules, matched)
     return matched
 end
 
@@ -134,9 +139,11 @@ local function cancelClose(rule)
 end
 
 local function closeWindows(app, rule)
+    local ok, windows = pcall(function() return app:allWindows() end)
+    if not ok or not windows then return 0 end
     local closed, failed, skippedFullScreen = 0, 0, 0
 
-    for _, win in ipairs(app:allWindows()) do
+    for _, win in ipairs(windows) do
         local standard = false
         pcall(function() standard = win:isStandard() end)
 
@@ -176,8 +183,6 @@ local function scheduleClose(rule)
         local app = findApp(rule)
         if not app then return end          -- 已退出
         if isFrontmost(app) then return end -- 期间又回到前台了
-        if windowCount(app) == 0 then return end
-
         closeWindows(app, rule)
     end)
 end
@@ -240,9 +245,9 @@ end
 local function handleWindowDestroyed()
     -- 窗口数量变化后，没有窗口的应用不需要继续等待关闭
     for _, rule in ipairs(rules) do
-        local app = findApp(rule)
-        if not app or windowCount(app) == 0 then
-            cancelClose(rule)
+        if states[rule.key].timer then
+            local app = findApp(rule)
+            if not app or windowCount(app) == 0 then cancelClose(rule) end
         end
     end
 end
@@ -323,7 +328,7 @@ appWatcher:start()
 
 windowFilter = hs.window.filter.new(function(win)
     local ok, app = pcall(function() return win:application() end)
-    return ok and #matchingRules(app) > 0
+    return ok and matchApp(app, rules)
 end)
 windowFilter:subscribe(hs.window.filter.windowFocused, handleWindowTouched)
 windowFilter:subscribe(hs.window.filter.windowCreated, handleWindowTouched)

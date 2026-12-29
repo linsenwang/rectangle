@@ -10,6 +10,7 @@ local async = AutoPolicy.async
 local root = hs.configdir .. "/bin/"
 local helper = "/Library/PrivilegedHelperTools/local.hammerspoon.charge-limit"
 local access = root .. "charge-access"
+local sudoRule = "/private/etc/sudoers.d/hs-charge-limit-" .. hs.fs.attributes(os.getenv("HOME")).uid
 local key = "chargeLimit.v1"
 local prefs = hs.settings.get(key)
 local menu = assert(hs.menubar.new(), "无法创建电池菜单")
@@ -18,8 +19,7 @@ local probe
 local fmt = string.format
 
 local function installed()
-    local uid = hs.fs.attributes(os.getenv("HOME")).uid
-    return hs.fs.attributes(helper) and hs.fs.attributes("/private/etc/sudoers.d/hs-charge-limit-" .. uid) ~= nil
+    return hs.fs.attributes(helper) and hs.fs.attributes(sudoRule) ~= nil
 end
 
 local function conflict()
@@ -40,8 +40,8 @@ local function powerStatus()
     return charging and "充电中" or "已停止充电"
 end
 
-local function describe()
-    if conflict() then return "AlDente 正在运行，暂停接管" end
+local function describe(paused)
+    if paused then return "AlDente 正在运行，暂停接管" end
     if failure then return failure end
     if not last then return "正在读取固件…" end
     if not last.auto then return "手动模式 · 修改时授权" end
@@ -49,10 +49,11 @@ local function describe()
     return target.name .. " · 自动调节"
 end
 
-local shownLabel
+local shownLabel, shownTip
 local function render()
+    local paused = conflict()
     local label = "…"
-    if conflict() then label = "Ⅱ"
+    if paused then label = "Ⅱ"
     elseif failure then label = "!"
     elseif last then label = last.active and tostring(last.high) or "–" end
 
@@ -68,7 +69,11 @@ local function render()
         shownLabel = label
     end
     local limits = last and last.active and fmt("充电上限 %d%% · 恢复阈值 %d%%", last.high, last.low)
-    menu:setTooltip((limits and (limits .. "\n") or "") .. powerStatus() .. " · " .. describe())
+    local tip = (limits and (limits .. "\n") or "") .. powerStatus() .. " · " .. describe(paused)
+    if tip ~= shownTip then
+        menu:setTooltip(tip)
+        shownTip = tip
+    end
 end
 
 local function stopProbe()
@@ -139,7 +144,7 @@ local function persist(nextPrefs)
     hs.settings.set(key, prefs)
 end
 
-local function snapshot(state, p)
+local function snapshot(state, p, screens)
     local now = os.time()
     local t = os.date("*t", now)
     local b = hs.battery._appleSmartBattery() or {}
@@ -149,15 +154,54 @@ local function snapshot(state, p)
     if b.AppleRawCurrentCapacity and (b.AppleRawMaxCapacity or 0) > 0 then
         state.raw = 100 * b.AppleRawCurrentCapacity / b.AppleRawMaxCapacity
     end
-    state.auto = installed() or false
-    if state.auto and p.dock then
-        local screens = AutoPolicy.snapshot()
-        state.docked = screens.external and screens.lidClosed
-    end
+    if screens then state.docked = screens.external and screens.lidClosed end
     if p.untilTime and (state.ac == false or now >= p.untilTime) then
         p.untilTime = nil
     end
     return rule.target(p, state, cfg)
+end
+
+local function applyState(state, p, reader, change, manual, screens)
+    if policy.started == false then busy, pending = false, nil; return end
+    last = state
+    local desired = snapshot(state, p, screens)
+    target = desired
+    if conflict() then stopProbe(); return finish() end
+    if not state.ac then stopProbe() end
+    if not change and (not state.auto or p.off) then return finish() end
+    local changed = change or p.hold ~= desired.hold or p.untilTime ~= prefs.untilTime
+    p.hold = desired.hold
+    if rule.matches(state, desired) then
+        if changed then persist(p) end
+        if manual then observe(reader, false) end
+        return finish()
+    end
+    stopProbe()
+    local notifyStop = change and desired.active and (not state.active or desired.high < state.high)
+        and (hs.battery.percentage() or 0) >= desired.high
+    local args = desired.active and {"set", tostring(desired.low), tostring(desired.high)} or {"off"}
+    local path = access
+    if state.auto then
+        path = "/usr/bin/sudo"
+        table.insert(args, 1, helper)
+        table.insert(args, 1, "-n")
+    end
+    log("切换为 %s %s", desired.name, desired.active and range(desired) or "")
+    async.run(path, args, function(rc, stdout, stderr)
+        local result = rc == 0 and rule.parse(stdout)
+        if not result or not rule.matches(result, desired) then
+            if stderr:find("%-128") then
+                pending = true
+                return finish()
+            end
+            return finish("限充写入未确认，请刷新或检查授权", stderr .. stdout)
+        end
+        if changed then persist(p) end
+        last.active, last.low, last.high = result.active, result.low, result.high
+        last.temp, last.current = result.temp, result.current
+        observe(reader, notifyStop)
+        finish()
+    end, state.auto and 10 or nil)
 end
 
 -- 每次操作先读当前值。自动写入永远使用 sudo -n，后台不能弹出密码框。
@@ -174,48 +218,17 @@ local function refresh(change, manual)
             persist({low = valid and state.low or cfg.low, high = valid and state.high or cfg.high,
                 off = not state.active or not valid})
         end
-        last = state
         local p = {}
         for k, v in pairs(prefs) do p[k] = v end
         if change then change(p) end
-        local desired = snapshot(state, p)
-        target = desired
-        if conflict() then stopProbe(); return finish() end
-        if not state.ac then stopProbe() end
-        if not change and (not state.auto or p.off) then return finish() end
-        local changed = change or p.hold ~= desired.hold or p.untilTime ~= prefs.untilTime
-        p.hold = desired.hold
-        if rule.matches(state, desired) then
-            if changed then persist(p) end
-            if manual then observe(reader, false) end
-            return finish()
+        state.auto = installed() or false
+        if state.auto and p.dock and not p.off then
+            AutoPolicy.snapshotAsync(function(screens)
+                applyState(state, p, reader, change, manual, screens)
+            end)
+        else
+            applyState(state, p, reader, change, manual)
         end
-        stopProbe()
-        local notifyStop = change and desired.active and (not state.active or desired.high < state.high)
-            and (hs.battery.percentage() or 0) >= desired.high
-        local args = desired.active and {"set", tostring(desired.low), tostring(desired.high)} or {"off"}
-        local path = access
-        if state.auto then
-            path = "/usr/bin/sudo"
-            table.insert(args, 1, helper)
-            table.insert(args, 1, "-n")
-        end
-        log("切换为 %s %s", desired.name, desired.active and range(desired) or "")
-        async.run(path, args, function(rc, stdout, stderr)
-            local result = rc == 0 and rule.parse(stdout)
-            if not result or not rule.matches(result, desired) then
-                if stderr:find("%-128") then
-                    pending = true
-                    return finish()
-                end
-                return finish("限充写入未确认，请刷新或检查授权", stderr .. stdout)
-            end
-            if changed then persist(p) end
-            last.active, last.low, last.high = result.active, result.low, result.high
-            last.temp, last.current = result.temp, result.current
-            observe(reader, notifyStop)
-            finish()
-        end, state.auto and 10 or nil)
     end, 6)
 end
 
@@ -265,9 +278,10 @@ local function menuItems()
         end
         item(last.active and fmt("恢复阈值 %d%%  ·  充电上限 %d%%", last.low, last.high) or "固件限充已关闭")
     end
-    item(busy and "正在处理…" or describe())
+    local paused = conflict()
+    item(busy and "正在处理…" or describe(paused))
     separator()
-    local blocked = busy or conflict() or not last
+    local blocked = busy or paused or not last
     if last and prefs then
         local presets = {}
         for _, pair in ipairs({{79,80}, {75,80}, {70,80}, {80,90}, {90,95}}) do
@@ -325,7 +339,7 @@ end
 menu:setMenu(menuItems)
 M.menu, M.items = menu, menuItems
 function M.refresh() refresh(nil, true) end
-function M.status() return last, describe() end
+function M.status() return last, describe(conflict()) end
 policy = AutoPolicy.new({
     name = "Battery", poll = cfg.poll, onLoad = false,
     apply = function() refresh() end,

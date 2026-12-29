@@ -84,10 +84,9 @@ local function ipMatches(ip)
 end
 
 -- 有线网络没有 SSID，改用 IPv4 网段判断；返回匹配的活动接口名
-local function currentWired()
-    local wifiDevice = "en0"
-    local wifi = hs.wifi.interfaceDetails()
-    if wifi and wifi.interface then wifiDevice = wifi.interface end
+local function currentWired(wifi)
+    wifi = wifi or hs.wifi.interfaceDetails()
+    local wifiDevice = wifi and wifi.interface or "en0"
 
     for _, ifName in ipairs(hs.network.interfaces() or {}) do
         if ifName ~= wifiDevice then
@@ -100,21 +99,6 @@ local function currentWired()
             end
         end
     end
-end
-
-local function wifiPowered()
-    local details = hs.wifi.interfaceDetails()
-    return details and details.power == true
-end
-
-local ssidPermissionWarned = false
-
--- macOS 14+ 读取 SSID 需要定位权限；缺权限时 currentNetwork() 恒为 nil
-local function checkSSIDAccess()
-    if ssidPermissionWarned or not wifiPowered() then return end
-    if currentSSID() ~= nil then return end
-    ssidPermissionWarned = true
-    log("无法读取当前 Wi-Fi 名称，Hammerspoon 缺少定位权限；请在 系统设置 > 隐私与安全性 > 定位服务 中允许 Hammerspoon")
 end
 
 -- 延迟执行前再次确认仍连着目标网络，避免刚连上又切走时误开
@@ -136,7 +120,12 @@ end
 local lastSSID = currentSSID()
 log("启动时读取到 Wi-Fi " .. tostring(lastSSID))
 
-local lastWired = currentWired()
+-- 启动时共用一次 Wi-Fi 查询；延迟执行和事件回调仍读取实时信息。
+local startupWifi = hs.wifi.interfaceDetails() or {}
+if startupWifi.power and lastSSID == nil then
+    log("无法读取当前 Wi-Fi 名称，Hammerspoon 缺少定位权限；请在 系统设置 > 隐私与安全性 > 定位服务 中允许 Hammerspoon")
+end
+local lastWired = currentWired(startupWifi)
 log("启动时读取到有线网络 " .. tostring(lastWired))
 
 local function handleWifiChange()
@@ -214,8 +203,6 @@ if config.checkOnLoad then
         end)
     end
 end
-
-checkSSIDAccess()
 
 log("已启动 连接 " .. table.concat(config.ssidPatterns, " / ") ..
     " Wi-Fi 或 " .. table.concat(config.wiredPatterns, " / ") .. " 有线网段时自动打开蓝牙")

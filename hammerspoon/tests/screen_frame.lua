@@ -41,9 +41,11 @@ end
 
 local external, hidden, fullscreen, offline = false, false, false, false
 local prefReads, scriptReads, writes = 0, 0, {}
+local screenReads, denyRead, fallbackReads = 0, false, 0
 local prefDelay = 0.05
+local screenID = 1
 local screen = {
-    id = function() return 1 end,
+    id = function() return screenID end,
     name = function() return external and "External" or "Built-in" end,
     fullFrame = function() return {x = -1600, y = 10, w = 1600, h = 900} end,
 }
@@ -51,7 +53,10 @@ local mt = {frame = function() return {y = -1} end}
 local frames = {}
 hs = {
     timer = {doAfter = after, delayed = {new = delayed}, secondsSinceEpoch = function() return time end},
-    screen = {allScreens = function() return offline and {} or {screen} end, watcher = {new = watcher}},
+    screen = {allScreens = function()
+        screenReads = screenReads + 1
+        return offline and {} or {screen}
+    end, watcher = {new = watcher}},
     application = {watcher = {new = watcher, activated = 1}},
     caffeinate = {watcher = {new = watcher, systemDidWake = 2}},
     getObjectMetatable = function() return mt end,
@@ -63,6 +68,7 @@ hs = {
     osascript = {applescript = function(cmd)
         if cmd:find("to get") then
             scriptReads = scriptReads + 1
+            if denyRead then return false end
             return true, hidden
         end
         hidden = cmd:match("true$") ~= nil
@@ -79,6 +85,12 @@ hs = {
         return {start = function()
             if path == "/usr/bin/defaults" then
                 assert(args[1] == "read")
+                if args[3] == "_HIHideMenuBar" then
+                    fallbackReads = fallbackReads + 1
+                    local response = hidden and "1" or "0"
+                    after(0.5, function() cb(0, response) end)
+                    return true
+                end
                 prefReads = prefReads + 1
                 local response = fullscreen and "1" or "0"
                 after(prefDelay, function() cb(0, response) end)
@@ -102,18 +114,34 @@ policy.screenWatcher.fire()
 advance(16)
 assert(#writes == 2 and not hidden and prefReads == 3)
 local reads = prefReads
+local scans = screenReads
 for _ = 1, 5 do
     policy.appWatcher.fire(nil, hs.application.watcher.activated)
     advance(0.1)
 end
 advance(4)
 assert(prefReads == reads + 1 and scriptReads == prefReads, "连续应用切换没有合并")
+assert(screenReads == scans + 1, "偏好未变时不必重复枚举屏幕")
 
 -- 只修正全屏偏好，然后确认一次；普通菜单栏无须改写。
 fullscreen = true
 policy:refresh()
-advance(2)
+advance(0.1)
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+advance(0.8)
+assert(prefReads == reads + 2, "应用切换不应抢在写后复查前重复查询")
+advance(1.1)
 assert(not fullscreen and #writes == 2 and prefReads == reads + 3)
+
+-- 自动化权限不可用时，异步回退查询也必须丢弃过期结果。
+hidden, denyRead = true, true
+policy:refresh()
+advance(0.1)
+assert(fallbackReads == 1)
+hidden, denyRead = false, false
+policy:refresh()
+advance(1)
+assert(#writes == 2)
 
 -- 新查询已完成后才返回的旧结果不能覆盖新请求。
 prefDelay = 1.5
@@ -137,7 +165,36 @@ assert(#writes == 3)
 offline = false
 advance(2)
 assert(hidden and #writes == 4)
+
+-- 进入手动模式时取消写后复查、前台切换和补检。显隐产生的屏幕事件不能恢复。
+assert(policy.verifyTimer and not MenuBarAutoHide.isManual())
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+assert(MenuBarAutoHide.setManual(true))
+assert(not policy.verifyTimer)
+hidden = false
+reads = prefReads
+policy.screenWatcher.fire()
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+policy.wakeWatcher.fire(hs.caffeinate.watcher.systemDidWake)
+advance(15)
+assert(MenuBarAutoHide.isManual() and prefReads == reads and not hidden)
 policy:stop()
+policy:start()
+advance(1)
+assert(MenuBarAutoHide.isManual() and prefReads == reads)
+
+-- 恢复时开始的异步读取不能覆盖再次暂停后的手动设置。
+MenuBarAutoHide.setManual(false)
+assert(prefReads == reads + 1)
+MenuBarAutoHide.setManual(true)
+advance(1)
+assert(not hidden and #writes == 4)
+screenID = 2
+policy.screenWatcher.fire()
+advance(2)
+assert(not MenuBarAutoHide.isManual() and hidden and #writes == 5)
+policy:stop()
+screenID = 1
 
 -- 查询过程中多次切换显示器，只重查一次。旧结果即使屏幕 ID 一样也不能生效。
 local displayUpdates, reflows, protections = 0, 0, 0

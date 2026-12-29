@@ -1,9 +1,10 @@
 -- lua tests/layout.lua。两套快捷键共用同一组模拟窗口，所有布局只保存在内存中。
 package.path = "./lib/?.lua;" .. package.path
 local function rect(x, y, w, h) return {x=x, y=y, w=w, h=h} end
+local nameReads = 0
 local function screen(id, bounds)
     return {
-        id = function() return id end, name = function() return "屏幕" .. id end,
+        id = function() return id end, name = function() nameReads = nameReads + 1 return "屏幕" .. id end,
         bounds = bounds, frame = function(self) return self.bounds end,
     }
 end
@@ -59,6 +60,7 @@ require("display_layout")
 assert(screenReads == 0 and windowReads == 0)
 assert(not WorkspaceLayout.save("a/b") and not WorkspaceLayout.save("  "))
 assert(WorkspaceLayout.save("办公"))
+assert(nameReads == 1, "同屏多个窗口只查一次显示器名称")
 local saved = files["/mock/layout_办公.json"]
 assert(#saved == 3 and saved[1].winId == 1 and saved[3].winId == 4)
 writeError = true
@@ -111,4 +113,5 @@ keys.restoreDisplay()
 assert(windowReads == 1 and screenReads == 1)
 assert(a.bounds.x == 111 and b.bounds.x == 555 and b.bounds.y == 20 and b.bounds.h == 1600)
 assert(c.bounds.x == -800 and c.bounds.w == 800 and other.writes == 1 and docked.writes == 0)
+assert(require("layout_snapshot").restore({false, {}}, screens, "display") == 0 and windowReads == 1)
 print("layout OK")

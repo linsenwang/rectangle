@@ -13,7 +13,7 @@ WindowSplit = {}
 _G.StitchFullscreen = WindowSplit  -- 兼容原控制台接口
 
 -- 参与拼接的窗口：标准窗口、非最小化、不在 Edge Dock 槽位、尺寸合理
-local function isUsableWindow(win)
+local function usableFrame(win)
     if not win then return false end
 
     -- 排除拿不到有效窗口 id 的影子窗口（id 为 0），它们写不进去也容易和真窗口重名
@@ -34,7 +34,7 @@ local function isUsableWindow(win)
     local okFrame, frame = pcall(function() return win:frame() end)
     if not okFrame or not frame or frame.w < 50 or frame.h < 50 then return false end
 
-    return true
+    return frame
 end
 
 -- 按「最近焦点」排序的窗口列表（最前面的是当前窗口，其次是上一个焦点窗口）
@@ -42,38 +42,30 @@ end
 local focusOrderFilter = hs.window.filter.new(true)
 focusOrderFilter:setSortOrder(hs.window.filter.sortByFocusedLast)
 
-local function windowsByFocus()
-    local list = {}
-    for _, win in ipairs(focusOrderFilter:getWindows()) do
-        if isUsableWindow(win) then
-            list[#list + 1] = win
-        end
-    end
-    return list
-end
-
--- 取出要拼接的两个窗口：当前窗口 + 下一个最近焦点的窗口
--- 优先同一块屏幕上的窗口；都没有时退回任意屏幕上最近焦点的窗口
+-- 按焦点顺序只查到第一个同屏窗口。没有同屏候选时用首个可用窗口。
+-- 把筛选时已经读取的 frame 一并交给拼接步骤，避免再走一遍辅助功能接口。
 local function pickTwoWindows()
     local focused = hs.window.focusedWindow()
-    if not isUsableWindow(focused) then return nil end
-
+    local fa = usableFrame(focused)
+    if not fa then return nil end
     local screen = focused:screen()
     if not screen then return nil end
 
-    local other, fallback
-    for _, win in ipairs(windowsByFocus()) do
-        if win:id() ~= focused:id() then
-            local winScreen = win:screen()
-            if winScreen and winScreen:id() == screen:id() then
-                other = win
-                break
+    local focusedId, screenId = focused:id(), screen:id()
+    local fallback, fallbackFrame
+    for _, win in ipairs(focusOrderFilter:getWindows()) do
+        if win:id() ~= focusedId then
+            local fb = usableFrame(win)
+            if fb then
+                local winScreen = win:screen()
+                if winScreen and winScreen:id() == screenId then
+                    return focused, win, screen, fa, fb, true
+                end
+                if not fallback then fallback, fallbackFrame = win, fb end
             end
-            fallback = fallback or win
         end
     end
-
-    return focused, (other or fallback), screen
+    return focused, fallback, screen, fa, fallbackFrame, false
 end
 
 -- 上一次拼接的结果：记住窗口对、各自宽度和左右顺序，供「再按一次」对调用
@@ -81,11 +73,7 @@ end
 local lastStitch = nil
 
 -- 两个窗口当前是否正好左右并排铺满整块屏幕（判断还能不能继续对调）
-local function isSideBySideFullscreen(winA, winB, sf)
-    local okA, fa = pcall(function() return winA:frame() end)
-    local okB, fb = pcall(function() return winB:frame() end)
-    if not okA or not okB or not fa or not fb then return false end
-
+local function isSideBySideFullscreen(fa, fb, sf)
     local function near(a, b)
         return math.abs(a - b) < 2
     end
@@ -104,7 +92,7 @@ end
 
 -- 拼接全屏
 function WindowSplit.stitch()
-    local focused, other, screen = pickTwoWindows()
+    local focused, other, screen, fa, fb, sameScreen = pickTwoWindows()
 
     if not focused then
         notify("拼接全屏", "当前没有可用窗口")
@@ -124,7 +112,7 @@ function WindowSplit.stitch()
         and lastStitch.screenId == screen:id()
         and lastStitch.widths[idA] and lastStitch.widths[idB]
         and ((ids[1] == idA and ids[2] == idB) or (ids[1] == idB and ids[2] == idA))
-        and isSideBySideFullscreen(focused, other, sf)
+        and isSideBySideFullscreen(fa, fb, sf)
 
     local leftWin, rightWin, leftW, rightW
     if toggle then
@@ -138,12 +126,7 @@ function WindowSplit.stitch()
         rightW = lastStitch.widths[rightWin:id()]
     else
         -- 第一次拼接：宽度比例和左右顺序都按窗口当前位置来
-        local fa = focused:frame()
-        local fb = other:frame()
-
         -- 同一屏幕上按中心位置决定左右（靠左的留在左边）；重合或跨屏时当前窗口在左
-        local sameScreen = focused:screen() and other:screen()
-            and focused:screen():id() == other:screen():id()
         local aLeft = true
         if sameScreen then
             aLeft = (fa.x + fa.w / 2) <= (fb.x + fb.w / 2)

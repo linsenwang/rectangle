@@ -94,6 +94,8 @@ define("lock", KeyboardLockConfig.toggleMods, KeyboardLockConfig.toggleKey, "锁
 group("其他")
 define("speaker", command, "b", "iLoud 强制重连")
 define("info", command, "i", "查看屏幕信息")
+define("controls", command, ",", "控制面板")
+define("performance", command, ".", "性能监控")
 define("help", mash, "/", "按住显示本面板")
 
 function M.get(id)
@@ -101,13 +103,15 @@ function M.get(id)
 end
 
 -- 标明同步的用户操作。异常或嵌套调用后也要恢复，避免误标后续系统重排。
-local function userAction(fn)
+local function userAction(id, fn)
     if not fn then return nil end
     return function(...)
         local previous = M.inCallback
         M.inCallback = true
+        local started = Performance and Performance.start()
         local ok, err = xpcall(fn, debug.traceback, ...)
         M.inCallback = previous
+        if started then Performance.finish("shortcut", id, started, ok) end
         if not ok then error(err, 0) end
     end
 end
@@ -119,7 +123,7 @@ function M.bind(id, pressed, released)
         M.problems[#M.problems + 1] = "重复注册 " .. id
         return nil
     end
-    entry.handle = hs.hotkey.bind(entry.mods, entry.key, userAction(pressed), userAction(released))
+    entry.handle = hs.hotkey.bind(entry.mods, entry.key, userAction(id, pressed), userAction(id, released))
     if not entry.handle then
         M.problems[#M.problems + 1] = "无法启用 " .. entry.label .. " " .. entry.description
     end

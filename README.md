@@ -57,6 +57,32 @@ gnome-extensions enable rectangle-window-manager@yangqian
 主修饰键为 `Ctrl + Option` (⌃⌥)。按住 `⌃⌥ /` 查看已启用的快捷键。
 在 `hammerspoon/lib/shortcuts.lua` 中修改按键映射，重载时会检测冲突，帮助面板也会同步更新。
 
+### 控制面板
+
+切到要设置的应用，按 **`⌃⌥⌘ ,`** 打开控制面板。应用名和 bundle ID 在打开时确定，切换应用后重新按快捷键即可更换目标。按 **`⌃⌥⌘ .`** 直接打开性能监控。也可在控制台调用 `ControlCenter.show()` 或 `ControlCenter.show("performance")`。
+
+| 页面 | 用法 |
+| --- | --- |
+| 当前应用 | 分别暂停手势、鼠标吸附或自动重排。手动窗口快捷键仍可用。离开后恢复自动操作，后台的排除窗口也会跳过自动重排。 |
+| 当前应用 · Edge Dock | 设置悬停滑出和移开收起的秒数，0 为立即触发。关闭自动重开可阻止恢复槽位时拉起应用及自动重开微信主窗口，保留已有窗口的自动停靠。 |
+| 验证码 | 默认沿用原来的输入框检查。打开「只粘贴到白名单应用」后，点击「加入白名单」。空名单或名单外的应用只复制。按 bundle ID 精确匹配，浏览器中同一应用的各网站共用此规则。 |
+| 手势学习 | 在鼠标和触控板之间切换，查看每个动作的样本数。清除单项、当前设备或全部样本均需确认，内置手势不受影响。 |
+| 显示器 | 分别暂停夜览或菜单栏自动调节，再到系统设置修改。关闭暂停、接入或断开显示器、重载配置会恢复自动。同屏唤醒、调整排列或分辨率保留暂停。 |
+| 性能 | 默认关闭。点击「开始采集」后统计快捷键、窗口查询、重排及后台任务，页面每两秒刷新，可暂停或清零。默认将至少 30 毫秒的窗口查询标为慢查询。重载后恢复配置。 |
+
+排除规则、Edge Dock 和验证码名单保存在本机 `hs.settings` 的 `rectangle.controls.v1` 中。手势清除会更新对应的本机学习记录。性能数据只保留在内存里。任务耗时包含等待，非零退出也计入失败，各项时长可能重叠。
+
+也可在 `hammerspoon/lib/config.lua` 设置固定规则。文件内的对应规则优先，面板显示为只读。示例如下。
+
+```lua
+AppExclusionsConfig.apps["Keynote"] = {gestures=true, snap=true, reflow=true}
+EdgeDockConfig.appRules["WeChat"] = {hoverDelay=0.18, hideDelay=0.3, autoReopen=false}
+VerificationCodeConfig.pasteAllowlist = {["com.apple.Safari"]=true}
+PerformanceConfig.slowWindowMs = 40
+```
+
+应用排除支持应用名和 bundle ID，填写 `true` 可同时暂停三项。Edge Dock 使用应用名。将 `pasteAllowlist` 设为 `nil` 可交回面板管理，设为 `{}` 可仅复制。要统计模块加载耗时，需将 `PerformanceConfig.enabled` 设为 `true` 后重载。
+
 ### 基础窗口管理
 
 | 快捷键 | 功能 |
@@ -227,7 +253,7 @@ BetterTouchTool（BTT）运行时，Hammerspoon 暂停下表中的手势，退�
 
 - 内置规则提供初始样本。新画法得到两个相似样本支持后可以识别，多次稳定出现后也会作为新的参照。不同动作难以区分时跳过。
 - 漏识别后如果在 2.5 秒内重画成功，系统会比较两笔。相似的重试反复出现才会被记住，关窗需要三次，其他动作需要两次。不会补发先前漏掉的动作。
-- 根据绘图时是否检测到双指触点区分触控板和鼠标。每种来源的每个动作最多保留 50 个归一化样本，保存在本机 Hammerspoon 偏好设置中，不保存绝对屏幕坐标。关闭学习后只使用内置识别。在学习开启时，可在 Hammerspoon 控制台运行 `require("input_gestures").training.clear()` 清空全部个人样本。
+- 根据绘图时是否检测到双指触点区分触控板和鼠标。每种来源的每个动作最多保留 50 个归一化样本，保存在本机 Hammerspoon 偏好设置中，不保存绝对屏幕坐标。关闭学习后只使用内置识别。在学习开启时，可在控制台运行 `require("input_gestures").training.clear("mouse", "close")` 清除鼠标折返手势样本。仅传 `"mouse"` 或 `"trackpad"` 清除对应设备的全部样本。无参数的 `clear()` 清空所有个人样本，控制台调用立即生效。
 
 三指按压（`threeFingerPress`）默认开启。单指滑动后可直接补两指按下，无需先抬手。三根手指可以一直放在触控板上，每次按下再松开关闭一次，按住期间不会连续关闭。只有收到匹配的松键事件才会关闭。若所有手指先离开且系统已报告按钮松开，最多等待 35 毫秒接收松键事件。
 

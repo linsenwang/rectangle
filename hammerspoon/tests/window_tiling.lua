@@ -1,9 +1,13 @@
 -- lua tests/window_tiling.lua。模拟三块屏幕，验证平铺、切换模式和快捷键撤销。
 package.path = "./lib/?.lua;" .. package.path
 local function rect(x,y,w,h) return {x=x, y=y, w=w, h=h} end
+local screenFrames = 0
 local function screen(id)
     return {id = function() return id end,
-        frame = function() return rect((id - 1) * 1000, 0, 1000, 800) end}
+        frame = function()
+            screenFrames = screenFrames + 1
+            return rect((id - 1) * 1000, 0, 1000, 800)
+        end}
 end
 local left, middle, right = screen(1), screen(2), screen(3)
 local screens, mouse = {left, middle, right}, right
@@ -70,6 +74,7 @@ assert(row[1].w == 600 and row[2].x == 490 and row[5].x == 1960 and gap < 0)
 TilingConfig.minWindowWidth = 0
 
 keys.tileApp()
+assert(screenFrames == 1, "单屏平铺只查目标屏幕")
 assert(a.bounds.x == 0 and b.bounds.x == 500 and a.reads == 1 and docked.writes == 0)
 keys.tileMode()
 keys.tileAll()

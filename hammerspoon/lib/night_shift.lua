@@ -1,93 +1,20 @@
--- ============================================
--- Night Shift 自动策略
---   外接显示器 + 合盖（合盖模式）→ 打开 Night Shift
---   使用内置显示器（无论是否外接屏）→ 关闭 Night Shift
--- 依赖 bin/nightshift：通过 CoreBrightness 私有接口开关 Night Shift，
--- 二进制缺失或源码更新时会在加载阶段自动用 clang 编译一次。
--- ============================================
-
+-- 外接屏 + 合盖时打开 Night Shift，其他情况关闭。
+-- 通过 CoreBrightness 私有接口切换，工具缺失或源码更新时异步编译。
 local log = require("feedback").logger("NightShift")
-
+local async = AutoPolicy.async
 NightShift = NightShift or {}
 
-local config = {
-    tool = hs.configdir .. "/bin/nightshift",
-    source = hs.configdir .. "/bin/nightshift.m",
-    -- 兜底轮询：Night Shift 自己的定时计划可能在两次屏幕事件之间改动状态
-    poll = 60,
-}
+local tool = hs.configdir .. "/bin/nightshift"
+local source = tool .. ".m"
 
 local function trim(value)
     return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- ============================================
--- 小工具编译与调用
--- ============================================
-
-local toolReady = false
-
 local function mtime(path)
     local attributes = hs.fs.attributes(path)
     return attributes and attributes.modification or 0
 end
-
-local function ensureTool()
-    local binaryTime = mtime(config.tool)
-    local sourceTime = mtime(config.source)
-
-    if binaryTime > 0 and binaryTime >= sourceTime then
-        toolReady = true
-        return true
-    end
-
-    if sourceTime == 0 then
-        log("找不到 " .. config.source)
-        return false
-    end
-
-    local clang = io.open("/usr/bin/clang", "r")
-    if not clang then
-        log("缺少 clang，无法编译 nightshift 工具")
-        return false
-    end
-    clang:close()
-
-    log("正在编译 nightshift 工具…")
-    local out, ok = hs.execute(string.format(
-        "/usr/bin/clang -O2 -fobjc-arc -framework Foundation -o '%s' '%s' 2>&1",
-        config.tool, config.source))
-    if not ok then
-        log("编译失败 " .. trim(out))
-        return false
-    end
-
-    toolReady = true
-    return true
-end
-
-local function readStatus()
-    local out, ok = hs.execute(string.format("'%s' status 2>&1", config.tool))
-    local state = trim(out)
-    if ok and (state == "on" or state == "off") then
-        return state == "on"
-    end
-    return nil, state
-end
-
-local function writeStatus(on)
-    local expect = on and "on" or "off"
-    local out, ok = hs.execute(string.format("'%s' %s 2>&1", config.tool, expect))
-    local state = trim(out)
-    if ok and state == expect then
-        return true
-    end
-    return false, state
-end
-
--- ============================================
--- 策略：外接屏 + 合盖才需要 Night Shift
--- ============================================
 
 local function describe(snapshot)
     if snapshot.external and snapshot.lidClosed then return "外接屏 + 合盖" end
@@ -95,44 +22,97 @@ local function describe(snapshot)
     return snapshot.lidClosed and "合盖（无外接屏）" or "内置屏"
 end
 
-local function apply(_, reason)
-    if not toolReady then return end
+local function ready(self)
+    return self.started and not self:isManual() and not self.pendingReason and not self.wakeTimer
+end
 
-    local snapshot = AutoPolicy.snapshot()
-    local want = snapshot.external and snapshot.lidClosed
+local function cancelRequest(self)
+    local request = self.request
+    self.request, self.nextReason = nil, nil
+    -- 已启动的写入尽量中止。查询和共享的合盖检测只丢弃结果，等回调释放 busy。
+    if request and request.write then pcall(request.write.terminate, request.write) end
+end
 
-    local actual, err = readStatus()
-    if actual == nil then
-        log("读取 Night Shift 状态失败 " .. (err ~= "" and err or "unknown"))
+-- 只保留一个进行中的任务和最新的刷新请求，切屏或唤醒期间丢弃旧查询。
+local function finish(self)
+    self.busy, self.request = false, nil
+    local reason = self.nextReason
+    self.nextReason = nil
+    if reason and ready(self) then self:refresh(reason) end
+end
+
+local function apply(self, reason)
+    if not ready(self) then return end
+    if self.busy then
+        self.nextReason = reason
         return
     end
-    if actual == want then return end
-
-    local ok, writeErr = writeStatus(want)
-    if ok then
-        log("%s %s，Night Shift 已%s", reason, describe(snapshot), want and "打开" or "关闭")
-    else
-        log("设置 Night Shift 失败 " .. (writeErr ~= "" and writeErr or "unknown"))
-    end
+    local request = {}
+    self.busy, self.request = true, request
+    async.run(tool, {"status"}, function(code, out, err)
+        if self.request ~= request or not ready(self) then return finish(self) end
+        local actual = trim(out)
+        if code ~= 0 or (actual ~= "on" and actual ~= "off") then
+            log("读取 Night Shift 状态失败 " .. trim(err .. out))
+            return finish(self)
+        end
+        -- 读取完毕后再取最新屏幕状态，可一并处理查询期间到达的请求。
+        reason = self.nextReason or reason
+        self.nextReason = nil
+        AutoPolicy.snapshotAsync(function(snapshot)
+            if self.request ~= request or self.nextReason or not ready(self) then return finish(self) end
+            local want = snapshot.external and snapshot.lidClosed and "on" or "off"
+            if want == actual then return finish(self) end
+            request.write = async.run(tool, {want}, function(rc, result, detail)
+                if self.request ~= request then return finish(self) end
+                if rc == 0 and trim(result) == want then
+                    log("%s %s，Night Shift 已%s", reason, describe(snapshot), want == "on" and "打开" or "关闭")
+                else
+                    log("设置 Night Shift 失败 " .. trim(detail .. result))
+                end
+                finish(self)
+            end, 5)
+        end)
+    end, 5)
 end
 
 local policy = AutoPolicy.new({
     name = "NightShift",
     debounce = 1.5,
     wakeDelay = 3,
-    poll = config.poll,
+    poll = 60, -- Night Shift 自身的定时计划可能在两次屏幕事件之间改动状态。
     apply = apply,
+    onManual = cancelRequest,
+    onStop = function(self)
+        self.pendingReason = nil
+        cancelRequest(self)
+    end,
 })
-
 NightShift.policy = policy
 
--- 手动重新评估一次（控制台调试用）
+function NightShift.setManual(enabled) return policy:setManual(enabled) end
+function NightShift.isManual() return policy:isManual() end
+
 function NightShift.apply(reason)
     policy:refresh(reason or "手动")
 end
 
-if ensureTool() then
-    policy:start()
-else
+local function unavailable(detail)
+    log(detail)
     notify("Night Shift 自动切换未启用", "无法准备 bin/nightshift，详见控制台")
+end
+
+local binaryTime, sourceTime = mtime(tool), mtime(source)
+if binaryTime > 0 and binaryTime >= sourceTime then
+    policy:start()
+elseif sourceTime == 0 then
+    unavailable("找不到 " .. source)
+else
+    log("正在编译 nightshift 工具…")
+    async.run("/usr/bin/clang", {"-O2", "-fobjc-arc", "-framework", "Foundation", "-o", tool, source},
+        function(code, out, err)
+            if policy.started == false or NightShift.policy ~= policy then return end
+            if code ~= 0 then return unavailable("编译失败 " .. trim(err .. out)) end
+            policy:start()
+        end, 45)
 end

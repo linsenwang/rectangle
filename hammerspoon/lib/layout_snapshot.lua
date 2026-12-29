@@ -2,7 +2,7 @@
 local M = {}
 
 function M.capture()
-    local layout, frames = {}, {}
+    local layout, screens = {}, {}
     for _, win in ipairs(hs.window.allWindows()) do
         if win:isStandard() and not dockSlotOf(win) then
             local app, screen = win:application(), win:screen()
@@ -10,12 +10,12 @@ function M.capture()
             local f = name and screen and win:frame()
             if f then
                 local id = screen:id()
-                frames[id] = frames[id] or screen:frame()
-                local sf = frames[id]
+                screens[id] = screens[id] or {frame = screen:frame(), name = screen:name()}
+                local sf = screens[id].frame
                 layout[#layout + 1] = {
                     app = name, title = win:title(), winId = win:id(),
                     x = f.x, y = f.y, w = f.w, h = f.h,
-                    screenId = id, screenName = screen:name(),
+                    screenId = id, screenName = screens[id].name,
                     screenX = sf.x, screenY = sf.y, screenW = sf.w, screenH = sf.h,
                 }
             end
@@ -40,6 +40,7 @@ local function match(layout, display)
             apps[item.app] = apps[item.app] or {titles = {}, windows = {}}
         end
     end
+    if not next(apps) then return matches end
     for _, win in ipairs(hs.window.allWindows()) do
         local app = win:application()
         local group = app and apps[app:name()]
@@ -117,7 +118,7 @@ function M.restore(layout, screens, mode)
     local display = mode == "display"
     local byId, byName = {}, {}
     for _, screen in ipairs(screens) do
-        local name, frame = screen:name(), screen:frame()
+        local name, frame = display and screen:name(), screen:frame()
         byId[screen:id()] = frame
         if name and not byName[name] then byName[name] = frame end
     end
@@ -130,7 +131,7 @@ function M.restore(layout, screens, mode)
             if not sf and display then sf = byName[item.screenName] end
             if not sf then
                 local screen = (not display and win:screen()) or hs.screen.mainScreen()
-                sf = screen and screen:frame()
+                sf = screen and (byId[screen:id()] or screen:frame())
             end
             if sf then
                 local rect = display and displayRect(item, sf) or workspaceRect(item, sf)

@@ -173,12 +173,12 @@ cycleState = {}
 thirdCycleState = {}
 
 -- 保存窗口原始状态
-function saveWindowState(win)
+function saveWindowState(win, frame)
     if not win then return end
     local id = win:id()
-    if id then
-        windowHistory[id] = win:frame()
-    end
+    frame = frame or win:frame()
+    if id then windowHistory[id] = frame end
+    return frame
 end
 
 -- 还原窗口
@@ -193,15 +193,14 @@ function restoreWindow(win)
 end
 
 -- 清理已关闭窗口的状态，避免长会话内存无限累积
-function cleanupWindowState()
+function cleanupWindowState(allWindows)
     marginCache = {}
     standardCache = {}
     axUiStateCache = {}
     if not (next(windowHistory) or next(cycleState) or next(thirdCycleState)) then return end
 
-    local allWindows = hs.window.allWindows()
     local validIds = {}
-    for _, win in ipairs(allWindows) do
+    for _, win in ipairs(allWindows or hs.window.allWindows()) do
         local id = win:id()
         if id then
             validIds[id] = true
@@ -224,7 +223,7 @@ function cleanupWindowState()
     prune(thirdCycleState, "thirdCycleState")
 end
 
--- 每 60 秒清理一次历史状态
+-- 独立使用时每 60 秒清理一次。WindowProfile 启动成功后会接管清理，共用一次窗口枚举。
 -- 必须保留定时器引用：hs.timer 的重复定时器一旦被 GC 就不再触发（此前这个清理是死掉的）
 windowStateCleanupTimer = hs.timer.doEvery(60, cleanupWindowState)
 

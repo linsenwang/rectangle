@@ -1,5 +1,10 @@
 package.path="./lib/?.lua;"..package.path
 local shapes=require("gesture_recognizer")
+local comparisons,difference=0,shapes.difference
+shapes.difference=function(a,b)
+    comparisons=comparisons+1
+    return difference(a,b)
+end
 local Learning=require("gesture_learning")
 local function path(...)
     local p,v={}, {...}
@@ -68,6 +73,31 @@ model.clear()
 assert(not next(storage) and not draw(0.41,73))
 assert(draw(0,74)=="close")
 
+-- 清除另一设备或动作不打断重试学习；清除目标动作同时移除其候选和上次漏识别。
+local original=model
+model=create({})
+for i=1,3 do
+    assert(not draw(0.41,2*i))
+    assert(model.clear("trackpad"))
+    assert(model.clear("mouse","switch"))
+    assert(draw(0.12,2*i+1)=="close")
+end
+assert(draw(0.41,8)=="close")
+assert(model.clear("mouse","close"))
+for i=1,2 do
+    assert(not draw(0.41,10+2*i))
+    assert(draw(0.12,11+2*i)=="close")
+end
+assert(not draw(0.41,16))
+assert(model.clear("mouse","close"))
+assert(draw(0.12,17)=="close")
+for i=1,2 do
+    assert(not draw(0.41,18+2*i))
+    assert(draw(0.12,19+2*i)=="close")
+end
+assert(not draw(0.41,24))
+model=original
+
 -- 去程很长时，极短回程和较明显的回程归一化后几乎相同，也应能通过重试学会。
 local short=create({})
 for i=1,3 do
@@ -121,8 +151,58 @@ assert(training.count("mouse","close")==1)
 training.clear()
 assert(not callback and not next(saved))
 
+-- 仅清一组时覆盖待写入的旧值，同时保留其他待写入的动作和设备。
+local function reload() return require("gesture_training").new() end
+local tasks={
+    close=fold(0.15), switch=path(0,400,0,0,0,380), cmdClick=path(0,0,0,400,0,20),
+    d=path(0,0,0,100,50,97,77,80,87,50,77,20,50,3,0,0),
+    z=path(0,0,100,0,0,100,100,100),
+}
+for key,points in pairs(tasks) do
+    assert(training.recognize(points,30,"mouse")==key)
+    assert(training.recognize(points,30,"trackpad")==key)
+end
+local pending=assert(callback)
+local function invalid(...)
+    local ok,err=training.clear(...)
+    assert(ok==false and type(err)=="string" and #err>0)
+    assert(callback==pending and not next(saved))
+    assert(training.count("mouse","close")==1 and training.count("trackpad","close")==1)
+end
+invalid(nil)
+invalid(nil,"close")
+invalid("mouse",nil)
+invalid("touch")
+invalid("trackpad","invalid")
+invalid("mouse","close","extra")
+assert(training.clear("mouse","close") and not callback)
+pending() -- 即使延迟回调残留，也不能恢复已清除的数据。
+training=reload()
+for key in pairs(tasks) do
+    assert(training.count("mouse",key)==(key=="close" and 0 or 1))
+    assert(training.count("trackpad",key)==1)
+end
+assert(training.clear("trackpad"))
+training=reload()
+for key in pairs(tasks) do
+    assert(training.count("trackpad",key)==0)
+    assert(training.count("mouse",key)==(key=="close" and 0 or 1))
+end
+assert(training.clear() and not callback and not next(saved))
+
+-- 偏好设置写入失败时向调用者报告，之后可再次清除。
+assert(training.recognize(fold(0.15),30,"mouse")=="close")
+training.resetSession()
+local clearSetting=hs.settings.clear
+hs.settings.clear=function() error("clear failed") end
+local ok,err=training.clear("mouse","close")
+assert(ok==false and err:find("clear failed",1,true))
+hs.settings.clear=clearSetting
+assert(training.clear("mouse","close") and not next(saved))
+
 -- 覆盖多种不同斜率、折返位置，存满后仍然限制每个动作的空间。
 local full=create({})
+comparisons=0
 for a=-15,15,5 do
     for b=-15,15,5 do
         for _,c in ipairs({20,50,90,170,300}) do
@@ -132,3 +212,6 @@ for a=-15,15,5 do
 end
 assert(full.count("mouse","close")==50)
 assert(full.count("trackpad","close")==0)
+-- 每笔最多比较 50 个近邻两轮，另有新样本与至多 49 个旧样本之间的库内比较。
+-- 初次满额时允许完整计算 50×49/2 对；之后不能重复全量计算。
+assert(comparisons <= 245*150 + 1225)

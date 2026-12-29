@@ -8,21 +8,19 @@ return function(EdgeDock)
     -- （那是一次全量 AX 枚举，实测 30-40 ms；这里约 60 µs）
     -- 已关闭的窗口对象 isStandard() 为 false 且 frame 尺寸为 0；
     -- 休眠后暂时变成非标准的窗口 frame 尺寸仍正常，不能当成已关闭
+    local function checkWindow(win, winId)
+        if winId and win:id() ~= winId then return false end
+        if win:isStandard() then return true, true end
+        local f = win:frame()
+        return f ~= nil and f.w > 0 and f.h > 0, false
+    end
+
+    -- 第二个返回值表示是否标准窗口，供同一回调复用，避免重复访问 AX。
     function EdgeDock.isSlotWindowAlive(slot)
         local win = slot and slot.win
         if not win then return false end
-
-        local ok, alive = pcall(function()
-            if slot.winId and win:id() ~= slot.winId then
-                return false
-            end
-            if win:isStandard() then
-                return true
-            end
-            local f = win:frame()
-            return f ~= nil and f.w > 0 and f.h > 0
-        end)
-        return ok and alive
+        local ok, alive, standard = pcall(checkWindow, win, slot.winId)
+        return ok and alive, standard
     end
 
     -- 解析槽位对应的应用实例
@@ -58,26 +56,28 @@ return function(EdgeDock)
             local isName = okn and name == appName
             if isBundle or isName then
                 if hasTargetWindow(app) then
-                    return app
+                    return app, win
                 end
                 if isBundle and not byBundle then byBundle = app end
                 if isName and not byName then byName = app end
             end
         end
 
-        return byBundle or byName or hs.application.get(appName)
+        return byBundle or byName or hs.application.get(appName), win
     end
 
     -- 验证槽位窗口是否仍然有效（后台定时器使用）
-    function EdgeDock.validateSlot(slotIndex)
+    -- 定时器在判活失败后已按 ID 搜过一次，连同应用一起复用本轮查询结果（包括未找到）。
+    function EdgeDock.validateSlot(slotIndex, resolvedApp, resolvedWin)
         local slot = EdgeDock.slots[slotIndex]
         if not slot then return nil end
 
         -- 快速路径：缓存的窗口对象还有效就不做 hs.window.get(id)（30-40 ms 全量 AX 枚举）
-        if EdgeDock.isSlotWindowAlive(slot) then
+        if not resolvedApp and EdgeDock.isSlotWindowAlive(slot) then
             return slot
         end
 
+        EdgeDock.cancelPointerTimers(slot)
         local oldWinId = slot.winId
         local appName = slot.appName or "unknown"
 
@@ -85,7 +85,7 @@ return function(EdgeDock)
         if not oldWinId or oldWinId == 0 or oldWinId == -1 then
             logCheck("槽位 " .. slotIndex .. " " .. appName .. " winId=" .. tostring(oldWinId) .. " 无效，尝试重新连接…")
             -- winId 无效，尝试重新连接
-            local reconnectedWin = EdgeDock.tryReconnect(slot)
+            local reconnectedWin = EdgeDock.tryReconnect(slot, resolvedApp)
             if reconnectedWin then
                 local newWinId = reconnectedWin:id()
                 logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接成功，新 winId=" .. tostring(newWinId))
@@ -98,7 +98,8 @@ return function(EdgeDock)
         end
 
         -- 尝试通过 winId 获取窗口对象
-        local win = hs.window.get(oldWinId)
+        local win = resolvedWin
+        if not resolvedApp then win = hs.window.get(oldWinId) end
         if win then
             -- 窗口仍然存在，检查是否和之前是同一个窗口对象
             local currentWinId = win:id()
@@ -122,7 +123,7 @@ return function(EdgeDock)
         end
 
         -- winId 失效，尝试重新连接
-        local reconnectedWin = EdgeDock.tryReconnect(slot)
+        local reconnectedWin = EdgeDock.tryReconnect(slot, resolvedApp)
         if reconnectedWin then
             local newWinId = reconnectedWin:id()
             if newWinId and newWinId ~= 0 then
@@ -145,7 +146,7 @@ return function(EdgeDock)
 
     -- 辅助函数：尝试重新连接窗口
     -- 注意：此函数只在确认能找到原窗口时才返回窗口，否则返回 nil
-    function EdgeDock.tryReconnect(slot)
+    function EdgeDock.tryReconnect(slot, resolvedApp)
 
         if not slot or not slot.appName then
             logReconnect("失败 槽位数据不完整")
@@ -154,7 +155,8 @@ return function(EdgeDock)
 
         logReconnect("开始 app=" .. slot.appName .. " savedWinId=" .. tostring(slot.winId) .. " savedTitle=" .. tostring(slot.winTitle))
 
-        local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
+        -- 已按 ID 查找失败或 ID 无效，按标题选择同名实例即可。
+        local app = resolvedApp or EdgeDock.resolveApp(slot.appName, nil, slot.winTitle)
         if not app then
             local bundleID = EdgeDock.bundleMap[slot.appName]
             if bundleID then

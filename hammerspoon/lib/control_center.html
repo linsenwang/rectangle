@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Rectangle · 控制面板</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f7;--panel:#fff;--ink:#202124;--sub:#686970;--line:#dfdfe5;--blue:#0668d4;--soft:#e5efff;--red:#c43030;--track:#c8c8ce;--good:#168453}
+@media(prefers-color-scheme:dark){
+:root{--bg:#1c1c1e;--panel:#29292c;--ink:#f5f5f7;--sub:#b3b3ba;--line:#424247;--blue:#68afff;--soft:#1e3c5c;--red:#ff8681;--track:#59595e;--good:#60dba1}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;user-select:none}
+header,nav,.row,.title,.buttons,footer{display:flex;align-items:center;gap:10px}
+header{padding:16px 24px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
+header b{font-size:17px;letter-spacing:-.5px}
+nav{margin-left:auto;background:var(--bg);border-radius:9px;padding:3px;gap:2px}
+button,select,input{font:inherit;font-size:13px;color:inherit;border:1px solid var(--line);border-radius:7px;padding:4px 11px;background:var(--panel)}
+button,select{cursor:pointer;white-space:nowrap}
+button:enabled:hover{color:var(--blue);background:var(--soft)}
+button:disabled,input:disabled{opacity:.5;cursor:default}
+nav button{background:transparent;border:0;color:var(--sub);padding:5px 16px}
+nav .selected{background:var(--panel);box-shadow:0 1px 4px #0002;color:var(--ink);font-weight:600}
+main{max-width:1050px;margin:auto;padding:20px 28px 30px}
+h1{font-size:21px;letter-spacing:-.4px;line-height:1.3;margin:0;overflow-wrap:anywhere}
+h2{font-size:13px;margin:18px 0 7px 3px}
+.box,.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.row{padding:10px 15px;min-height:44px}
+.row+.row{border-top:1px solid var(--line)}
+.grow{flex:1;min-width:0;overflow-wrap:anywhere}
+small,.hint,footer{font-size:12px;color:var(--sub)}
+small{display:block;margin-top:2px}
+.hint{margin:7px 3px 0}
+.title{justify-content:space-between}
+.switch{width:36px;height:21px;padding:2px;border-radius:22px;background:var(--track);border:0;flex:none}
+.switch::before{display:block;content:"";width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:transform .13s}
+.switch:enabled:hover{background:var(--track);filter:brightness(.92)}
+.switch[aria-checked=true],.switch[aria-checked=true]:enabled:hover{background:#1876ec}
+.switch[aria-checked=true]::before{transform:translateX(15px)}
+input[type=number]{width:80px;text-align:right;font-variant-numeric:tabular-nums}
+.danger{color:var(--red)}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:16px 0}
+.stat{padding:11px 14px}
+.stat strong{display:block;font-size:23px;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
+.stat small{margin:0}
+.table{margin-top:12px;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left;padding-left:15px}
+td:first-child{font-weight:500}
+thead{color:var(--sub)}
+tbody tr:hover{background:var(--soft)}
+tr:last-child td{border:0}
+.tag{display:inline-block;min-width:42px;font-size:11px;color:var(--sub);margin-right:6px}
+.good{color:var(--good)}
+footer{justify-content:space-between;margin:13px 3px}
+[hidden]{display:none!important}
+#notice{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);padding:7px 16px;color:white;background:#242428ee;border:1px solid #ffffff22;box-shadow:0 3px 15px #0002;border-radius:16px;font-size:13px}
+dialog{width:340px;padding:22px;background:var(--panel);border-radius:15px;border:1px solid var(--line);color:inherit}
+dialog::backdrop{background:#0004}
+dialog p{margin:4px 0 20px}dialog .buttons{justify-content:flex-end}
+@media(max-width:690px){header{padding:12px}header b{display:none}nav button{padding:5px 9px}main{padding:16px}.cards{grid-template-columns:repeat(2,1fr)}}
+</style></head>
+<body>
+<header>
+<svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#1876ec"/><g stroke="white" stroke-width="2" fill="none"><rect x="5.5" y="7" width="21" height="18" rx="3"/><path d="M14 7v18m0-9h12"/></g></svg><b>Rectangle</b>
+<nav aria-label="设置分区">
+<button data-page="app">当前应用</button><button data-page="paste">验证码</button>
+<button data-page="gestures">手势学习</button><button data-page="display">显示器</button><button data-page="performance">性能</button>
+</nav></header>
+<main>
+<section id="settings"></section>
+<section id="performance" hidden>
+<div class="title"><h1>性能监控</h1><div class="buttons"><small id="updated"></small><button id="pause"></button><button id="reset">清零</button></div></div>
+<div class="cards" id="cards"></div>
+<div class="title"><select id="filter" aria-label="过滤统计"></select><small>按最长耗时排序 · 单位为毫秒</small></div>
+<div class="box table">
+<table><thead><tr><th>项目</th><th>次数</th><th>最近</th><th>平均</th><th>最长</th><th>慢查询</th><th>失败</th></tr></thead><tbody id="rows"></tbody></table>
+</div>
+<footer>后台任务按实际经过时间计时，含等待。各项可重叠，不宜相加。仅保留本次会话的汇总数据。</footer>
+</section>
+</main>
+<div id="notice" role="status" hidden></div>
+<dialog id="confirm"><p></p><div class="buttons"><button id="cancel" autofocus>取消</button><button class="danger" id="accept">确认</button></div></dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const send = msg => window.webkit.messageHandlers.rectangle.postMessage(msg);
+let state, page, perf, refresh, toast, source = "mouse";
+const labels = {all:"全部项目",module:"模块",window:"窗口",shortcut:"快捷键",task:"任务",event:"事件",issues:"失败或慢查询"};
+function el(tag,text,cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function button(title,fn,disabled=false,cls="") {
+  const b=el("button",title,cls); b.disabled=disabled; b.onclick=fn; return b;
+}
+function confirmChange(text,fn) {
+  const d=$("confirm"); d.querySelector("p").textContent=text;
+  $("cancel").onclick=()=>d.close();
+  $("accept").onclick=()=>{d.close();fn()};
+  d.showModal();
+}
+function title(name,note,action) {
+  const top=el("div",null,"title"), left=el("div",null,"grow");
+  left.append(el("h1",name)); if(note) left.append(el("small",note));
+  top.append(left); if(action) top.append(action); $("settings").append(top);
+}
+function box(text) {
+  const b=el("div",null,"box");
+  $("settings").append(el("h2",text),b); return b;
+}
+function hint(text) { $("settings").append(el("p",text,"hint")) }
+function row(parent,label,control,detail) {
+  const r=el("div",null,"row"), text=el("div",label,"grow");
+  if(detail) text.append(el("small",detail));
+  r.append(text,control); parent.append(r);
+}
+function toggle(parent,label,on,fn,disabled=false,detail="") {
+  const b=button("",()=>fn(!on),disabled,"switch");
+  b.setAttribute("role","switch"); b.setAttribute("aria-label",label); b.setAttribute("aria-checked",String(!!on));
+  row(parent,label,b,detail);
+}
+function appPage(s) {
+  title(s.name || "未选择应用",s.bundle || "切换到目标应用，再按 ⌃⌥⌘ , 打开此面板");
+  const a=box("在此应用中暂停");
+  for(const [field,label] of Object.entries({gestures:"触控板与鼠标手势",snap:"拖动贴边吸附",reflow:"切换显示器时自动重排"}))
+    toggle(a,label,s.excluded[field],value=>send({action:"exclude",field,value}),!s.name||s.fixedExclusions);
+  hint(s.fixedExclusions?"此应用的排除规则由 config.lua 管理。":"离开应用后恢复自动操作。手动窗口快捷键始终可用。");
+  const d=box("Edge Dock · "+(s.name||"当前应用")), locked=!s.name||s.dock.fixed;
+  for(const [field,label] of Object.entries({hoverDelay:"悬停后滑出",hideDelay:"移开后收起"})) {
+    const input=el("input"); input.type="number"; input.min="0"; input.step="0.05"; input.value=s.dock[field];
+    input.disabled=locked; input.setAttribute("aria-label",label);
+    input.onchange=()=>{const value=input.valueAsNumber;
+      if(Number.isFinite(value)&&value>=0) send({action:"dock",field,value});
+      else input.value=s.dock[field]};
+    row(d,label+"（秒）",input);
+  }
+  toggle(d,"允许自动重开",s.dock.autoReopen,value=>send({action:"dock",field:"autoReopen",value}),locked,
+    "关闭后仍可手动启动应用，已有窗口仍可停靠。");
+  const foot=el("footer",s.dock.fixed?"此规则由 config.lua 管理。":"延迟从下次进入或离开槽位开始生效。");
+  foot.append(button("恢复默认",()=>send({action:"resetDock"}),locked||!s.dock.custom)); $("settings").append(foot);
+}
+function pastePage(s) {
+  const p=s.paste, ids=Array.isArray(p.allowed)?p.allowed:[];
+  title("验证码自动粘贴","只影响自动粘贴。收到验证码时仍会复制到剪贴板。");
+  const b=box("目标限制");
+  toggle(b,"只粘贴到白名单应用",p.restricted,value=>{
+    const change=()=>send({action:"restrict",value});
+    if(value) change(); else confirmChange("关闭后，所有符合原有输入框检查的应用都可以自动粘贴验证码。",change);
+  },p.fixed||!p.enabled, p.fixed?"白名单由 config.lua 管理。":!p.enabled?"自动粘贴已在配置中关闭。":"仍会检查输入框、焦点和剪贴板。");
+  const canAdd=p.restricted&&!p.fixed&&p.enabled&&s.bundle&&!ids.includes(s.bundle);
+  row(b,s.name||"未选择应用",button(ids.includes(s.bundle)?"已在名单":"加入白名单",()=>send({action:"allow",value:true}),!canAdd),s.bundle);
+  const list=box("白名单 · "+ids.length);
+  for(const bundle of ids)
+    row(list,bundle,button("移除",()=>send({action:"allow",value:false,bundle}),p.fixed,"danger"));
+  if(!ids.length) list.append(el("div",p.restricted?"名单为空，所有应用都只复制。":"启用限制后，可将当前应用加入白名单。","row"));
+  hint("要添加另一个应用，先切换到该应用，再按 ⌃⌥⌘ , 打开面板。");
+}
+function gesturesPage(s) {
+  const labels={mouse:"鼠标",trackpad:"触控板"};
+  const nav=el("nav");
+  for(const id in labels) nav.append(button(labels[id],()=>{source=id;draw()},false,id===source?"selected":""));
+  title("手势学习","清除个人样本会保留内置识别规则。",nav);
+  if(!s.samples) return hint("手势学习已停用。");
+  const b=box(labels[source]+" · 已学习的动作");
+  const clear=(scope,label,field="")=>confirmChange("确定清除"+label+"的学习样本？此操作无法撤销。",()=>send({action:"clear",scope,source,field,confirmed:true}));
+  for(const [key,name] of Object.entries({close:"折返 · 关闭窗口",cmdClick:"V 形 · ⌘ 点击",switch:"倒 V 形 · 切换应用",d:"D · ⌃⇧D",z:"Z · ⇧⌘F"})) {
+    const n=s.samples[source][key];
+    row(b,name,button("清除",()=>clear("one",labels[source]+"「"+name+"」",key),!n,"danger"),n+" 个样本");
+  }
+  const foot=el("footer");
+  foot.append(button("清除此设备",()=>clear("device",labels[source]),false,"danger"),button("清除所有学习记录",()=>clear("all","所有设备"),false,"danger"));
+  $("settings").append(foot);
+}
+function displayPage(s) {
+  title("显示器自动化","先暂停对应策略，再到 macOS 系统设置中手动调整。");
+  const b=box("临时手动控制");
+  for(const [field,label] of Object.entries({night:"夜览 Night Shift",menu:"菜单栏自动隐藏"})) {
+    const value=s.manual[field];
+    toggle(b,label,value,v=>send({action:"manual",field,value:v}),value==null,
+      value==null?"策略未启动":value?"已暂停自动调节，关闭开关即可恢复。":"当前由自动策略管理。");
+  }
+  hint("接入、拔出或更换显示器后自动恢复。同一组屏幕的唤醒、排列或分辨率变化会保留暂停状态。重载配置后恢复自动。");
+}
+function draw() {
+  $("settings").replaceChildren();
+  if(page!=="performance") ({app:appPage,paste:pastePage,gestures:gesturesPage,display:displayPage})[page](state);
+}
+function choose(next) {
+  page=next; clearInterval(refresh);
+  document.querySelectorAll("[data-page]").forEach(b=>b.classList.toggle("selected",b.dataset.page===page));
+  $("performance").hidden=page!=="performance"; $("settings").hidden=page==="performance";
+  draw();
+  if(page==="performance") send({action:"metrics"});
+}
+function renderSettings(data) {
+  state=data; choose(data.page||page||"app");
+  if(data.notice){clearTimeout(toast);$("notice").textContent=data.notice;$("notice").hidden=false;toast=setTimeout(()=>$("notice").hidden=true,1450)}
+}
+function refreshSettings() {
+  if(page==="display" || page==="gestures") send({action:"refresh"});
+}
+window.addEventListener("focus",refreshSettings);
+for(const b of document.querySelectorAll("[data-page]")) b.onclick=()=>{
+  if(state){choose(b.dataset.page);refreshSettings()}
+};
+for(const [k,label] of Object.entries(labels)) $("filter").add(new Option(label,k));
+$("filter").onchange=()=>{if(perf)renderMetrics(perf)};
+$("pause").onclick=()=>send({action:"monitor",value:!perf.enabled});
+$("reset").onclick=()=>confirmChange("清空本次会话的性能统计？运行中的任务会继续执行。",()=>send({action:"resetMetrics"}));
+function renderMetrics(data) {
+  perf=data;
+  clearInterval(refresh);
+  if(page==="performance" && data.enabled)
+    refresh=setInterval(()=>{if(!document.hidden)send({action:"metrics"})},2000);
+  const all=Array.isArray(data.rows)?data.rows:[];
+  const sum=field=>all.reduce((n,r)=>n+r[field],0);
+  $("pause").textContent=data.enabled?"暂停采集":all.length?"恢复采集":"开始采集";
+  $("updated").textContent=data.enabled?"每 2 秒刷新":all.length?"已暂停":"未开启";
+  $("cards").replaceChildren();
+  for(const [label,value] of [["模块加载 (ms)",all.filter(r=>r.kind==="module").reduce((n,r)=>n+r.totalMs,0).toFixed(1)],["任务运行中",sum("running")],["慢查询 ≥ "+data.threshold+" ms",sum("slow")],["失败次数",sum("failures")]]) {
+    const card=el("div",null,"stat"); card.append(el("small",label),el("strong",value,label==="失败次数"&&value?"danger":"")); $("cards").append(card);
+  }
+  const filter=$("filter").value;
+  const rows=all.filter(r=>filter==="all"||filter===r.kind||filter==="issues"&&(r.failures||r.slow));
+  rows.sort((a,b)=>b.maxMs-a.maxMs||a.name.localeCompare(b.name));
+  const body=$("rows"); body.replaceChildren();
+  for(const r of rows) {
+    const tr=el("tr"), name=el("td");
+    name.append(el("span",labels[r.kind],"tag"),document.createTextNode(r.name));
+    if(r.running) name.append(el("small",r.running+" 项运行中","good"));
+    tr.append(name,el("td",r.count));
+    for (const ms of [r.lastMs,r.totalMs/r.count,r.maxMs]) tr.append(el("td",r.count?ms.toFixed(2):"—"));
+    tr.append(el("td",r.kind==="window"?r.slow:"—",r.slow?"danger":""),el("td",r.failures,r.failures?"danger":""));
+    body.append(tr);
+  }
+  if(!rows.length){const tr=el("tr"),cell=el("td",!data.enabled&&!all.length?"点击「开始采集」临时开启监控，重载后恢复配置。":"暂无符合条件的记录");cell.colSpan=7;tr.append(cell);body.append(tr)}
+}
+send({action:"ready"});
+</script>
+</body></html>

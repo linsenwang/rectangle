@@ -49,6 +49,7 @@ local ncApp = nil            -- 通知中心应用对象
 local healthTimer = nil      -- 低频健康检查定时器（可选）
 local appWatcher = nil       -- 通知中心进程重启监听
 local restartTimer = nil -- 是否有待执行的重建
+local scanTimer = nil        -- 同一批创建事件只补扫一次
 local seen = {}              -- 通知标识 -> true（已处理过）
 local seenOrder = {}         -- 通知标识，按处理顺序（用于持久化和淘汰）
 local stateDirty = false
@@ -63,9 +64,13 @@ local function cfg()
 end
 
 -- 读取 AX 属性，元素已销毁时返回 nil
+local function readAttribute(el, name)
+    return el:attributeValue(name)
+end
+
 local function attr(el, name)
     if not el then return nil end
-    local ok, v = pcall(function() return el:attributeValue(name) end)
+    local ok, v = pcall(readAttribute, el, name)
     if ok then return v end
     return nil
 end
@@ -108,9 +113,11 @@ local function collectBanners()
 end
 
 -- 通知的可读文本：AXDescription（应用名, 标题, 副标题, 正文），再用标题/正文补齐
-local function bannerText(el)
+local TEXT_FIELDS = {"AXTitle", "AXValue"}
+local function bannerText(el, desc)
     local parts = {}
-    for _, name in ipairs({"AXDescription", "AXTitle", "AXValue"}) do
+    if type(desc) == "string" and desc ~= "" then parts[1] = desc end
+    for _, name in ipairs(TEXT_FIELDS) do
         local v = attr(el, name)
         if type(v) == "string" and v ~= "" then
             table.insert(parts, v)
@@ -129,9 +136,10 @@ end
 local function bannerKey(el)
     local id = attr(el, "AXIdentifier")
     if type(id) == "string" and id ~= "" then return id end
-    local text = bannerText(el)
+    local desc = attr(el, "AXDescription")
+    local text = bannerText(el, desc)
     if text == "" then return nil end
-    return textKey(text)
+    return textKey(text), desc, text
 end
 
 -- 返回命中的关键词，未命中返回 nil
@@ -191,8 +199,7 @@ local function extractCode(text)
 end
 
 -- 通知横幅的 AXDescription 以「应用名, 标题, …」开头
-local function isFromApp(el, names)
-    local desc = attr(el, "AXDescription")
+local function isFromApp(desc, names)
     if type(desc) ~= "string" then return false end
     for _, name in ipairs(names or {}) do
         if name ~= "" and desc:sub(1, #name) == name then
@@ -221,13 +228,30 @@ local EDITABLE_ROLES = {
 local SKIP_PASTE_BUNDLE_IDS = {
     [NC_BUNDLE_ID] = true,
     ["com.apple.loginwindow"] = true,
+    ["org.hammerspoon.Hammerspoon"] = true, -- 控制面板也有可编辑的数值框
     ["com.apple.ScreenSaver.Engine"] = true,
 }
 
+-- nil 沿用原规则。显式配置时只接受以 bundle ID 为键、true 为值的表。
+local function permitsPaste(allowlist, bundleID)
+    if allowlist == nil then return true end
+    if type(allowlist) ~= "table" or type(bundleID) ~= "string"
+        or rawget(allowlist, bundleID) ~= true then return false end
+    for id, allowed in next, allowlist do
+        if type(id) ~= "string" or id == "" or allowed ~= true then return false end
+    end
+    return true
+end
+
 -- 校验前台进程、窗口、焦点控件。无法确认焦点时保留剪贴板，交给用户粘贴。
-local function pasteTarget(conf)
+local function pasteTarget()
+    -- 发出按键前也要读取最新配置，允许用户在等待期间撤销授权。
+    local conf = VerificationCodeConfig
+    if type(conf) ~= "table" or conf.enabled == false or conf.autoPaste == false then return end
     local app = hs.application.frontmostApplication()
-    if not app or SKIP_PASTE_BUNDLE_IDS[app:bundleID()] then return end
+    if not app then return end
+    local bundleID = app:bundleID()
+    if SKIP_PASTE_BUNDLE_IDS[bundleID] or not permitsPaste(conf.pasteAllowlist, bundleID) then return end
     local win = app:focusedWindow()
     local id = win and win:id()
     if not id or id <= 0 then return end
@@ -235,23 +259,23 @@ local function pasteTarget(conf)
     if not el or el:pid() ~= app:pid() then return end
     if attr(el, "AXSubrole") == "AXSecureTextField" or attr(el, "AXEnabled") == false then return end
     if conf.pasteOnlyInTextFields ~= false and not EDITABLE_ROLES[attr(el, "AXRole")] then return end
-    return {app = app, pid = app:pid(), window = id, field = el}
+    return {app = app, bundleID = bundleID, pid = app:pid(), window = id, field = el}
 end
 
 local function pasteAndNotify(code, conf)
-    local ok, target
-    if conf.autoPaste ~= false then ok, target = pcall(pasteTarget, conf) end
-    local revision = hs.pasteboard.changeCount()
+    local ok, target = pcall(pasteTarget)
+    local revision = ok and target and hs.pasteboard.changeCount()
     Feedback.show("✅", code, { channel = "verification-code", timeout = conf.alertTimeout or 3 })
     if not ok or not target then return end
 
     pasteTimer = async.after(conf.pasteDelay or 0.3, function()
         pasteTimer = nil
-        local valid, current = pcall(pasteTarget, conf)
-        if not valid or not current or current.pid ~= target.pid or current.window ~= target.window
+        local valid, current = pcall(pasteTarget)
+        if not valid or not current or current.bundleID ~= target.bundleID
+            or current.pid ~= target.pid or current.window ~= target.window
             or current.field ~= target.field or hs.pasteboard.changeCount() ~= revision
             or hs.pasteboard.getContents() ~= code then
-            log("焦点或剪贴板已变化，取消自动粘贴")
+            log("粘贴条件已变化，取消自动粘贴")
             return
         end
         local sent = pcall(hs.eventtap.keyStroke, {"cmd"}, "v", 0, target.app)
@@ -263,11 +287,7 @@ local lastCopiedCode = nil
 local lastCopiedAt = 0
 
 -- 返回 true 表示这条通知已按验证码处理（不再走签到关键词）
-local function handleVerificationCode(el, text)
-    local conf = VerificationCodeConfig or {}
-    if conf.enabled == false then return false end
-    if not isFromApp(el, conf.appNames) then return false end
-
+local function handleVerificationCode(conf, text)
     local code = extractCode(text)
     if not code then return false end
 
@@ -405,16 +425,19 @@ end
 
 -- 处理一条通知（按标识去重）
 local function processBanner(el)
-    local key = bannerKey(el)
+    local key, desc, text = bannerKey(el)
     if not key or not markSeen(key) then return end
 
-    local text = bannerText(el)
+    -- 先按来源筛选，再跨进程读取标题和正文。无标识时复用计算哈希所读的文本。
+    if not text then desc = attr(el, "AXDescription") end
+    local conf = VerificationCodeConfig or {}
+    local checkCode = conf.enabled ~= false and isFromApp(desc, conf.appNames)
+    local checkKeyword = isFromApp(desc, cfg().appNames)
+    if not checkCode and not checkKeyword then return end
 
-    if handleVerificationCode(el, text) then
-        return
-    end
-
-    if not isFromApp(el, cfg().appNames) then return end
+    text = text or bannerText(el, desc)
+    if checkCode and handleVerificationCode(conf, text) then return end
+    if not checkKeyword then return end
     local kw = hitKeyword(text)
     if kw then
         runCommand("命中「" .. kw .. "」")
@@ -428,6 +451,8 @@ local function scan()
 end
 
 local function stopObserver()
+    async.cancel(scanTimer)
+    scanTimer = nil
     if observer then
         pcall(function() observer:stop() end)
         observer = nil
@@ -468,9 +493,12 @@ startObserver = function()
     observer:callback(function(_, element, notification)
         if isBanner(element) then
             processBanner(element)
-        elseif notification == "AXCreated" or notification == "AXWindowCreated" then
-            -- 通知中心窗口刚出现，补齐一次全量扫描
-            scan()
+        elseif not scanTimer and (notification == "AXCreated" or notification == "AXWindowCreated") then
+            -- 同一窗口会连续创建多个子元素。仅合并兜底扫描，横幅事件仍立即处理。
+            scanTimer = async.after(0, function()
+                scanTimer = nil
+                scan()
+            end)
         end
     end)
 
@@ -496,6 +524,7 @@ end
 -- 通知中心进程退出时观察者会失效，重新启动时重建
 local function startAppWatcher()
     appWatcher = hs.application.watcher.new(function(appName, event, app)
+        if event ~= hs.application.watcher.terminated and event ~= hs.application.watcher.launched then return end
         local bid = app and app:bundleID()
         local isNC = bid == NC_BUNDLE_ID or (bid == nil and appName == NC_APP_NAME)
         if not isNC then return end

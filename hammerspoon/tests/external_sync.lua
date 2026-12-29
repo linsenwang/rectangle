@@ -47,3 +47,31 @@ calls[1].done(0, "完成")
 volumes["/Volumes/改名后"] = nil
 tick()
 assert(#calls == 3 and not sync.running["AAA/课程 1"])
+
+-- 上一次同步已经结束时，挂载无关盘仍不应重复校验其余盘。
+calls[2].done(0, "完成")
+calls[3].done(0, "完成")
+volumes["/Volumes/改名后"] = mount("AAA")
+event(0, {path = "/Volumes/同名盘"})
+delayed()
+assert(#calls == 3)
+
+-- 单盘改名只检查该盘，三秒内挂载多个卷时每个目标各检查一次。
+event(3, {path = "/Volumes/另一块"})
+delayed()
+assert(#calls == 4 and calls[4].args[7] == "课程 2")
+calls[4].done(0, "完成")
+event(0, {path = "/Volumes/改名后"})
+event(0, {path = "/Volumes/另一块"})
+delayed()
+assert(#calls == 7)
+for i = 5, 7 do calls[i].done(0, "完成") end
+
+-- 缺失路径时回退到全检，后来的单盘事件不能覆盖它。
+event(0)
+event(0, {path = "/Volumes/同名盘"})
+delayed()
+assert(#calls == 10)
+for i = 8, 10 do calls[i].done(0, "完成") end
+sync.run()
+assert(#calls == 13)

@@ -12,35 +12,37 @@ local function nearest(available, p)
     return best
 end
 
+-- 只有换 ID 才需要复制上一帧。先预留所有未变的 ID，避免被前面的新 ID 抢走。
+local function unmatched(previous, touches)
+    local available = {}
+    for id,p in pairs(previous) do available[id] = p end
+    for _,t in ipairs(touches) do
+        if t.identity then available[t.identity] = nil end
+    end
+    return available
+end
+
 function M.new()
     local frame
     local function reset() frame = nil end
 
     local function update(touches, now)
         if not touches or #touches == 0 then return nil end
-        local points, ended, available, ids = {}, {}, {}, {}
+        local points, ended, available = {}, {}
         local device = touches[1].device
         local valid, count = not frame or frame.device == device, 0
-        if frame and frame.device == device then
-            for id,p in pairs(frame.points) do available[id] = p end
-            -- 预留未换 ID 的手指，使结果与事件数组的顺序无关。
-            for i,t in ipairs(touches) do
-                if available[t.identity] then
-                    ids[i], available[t.identity] = t.identity, nil
-                end
-            end
-        end
-        for i,t in ipairs(touches) do
+        local previous = valid and frame and frame.points
+        for _,t in ipairs(touches) do
             local p = t.normalizedPosition
             if t.type ~= "indirect" or t.resting or not t.identity or not p or t.device ~= device then
                 valid = false
             else
-                local id = ids[i]
-                if not id and t.phase ~= "began" then
-                    id = nearest(available, p)
-                    if id then available[id] = nil end
+                local id = t.identity
+                if previous and t.phase ~= "began" and (not previous[id] or points[id] or ended[id]) then
+                    available = available or unmatched(previous, touches)
+                    id = nearest(available, p) or id
+                    available[id] = nil
                 end
-                id = id or t.identity
                 if points[id] or ended[id] then valid = false end
                 if t.phase == "cancelled" or t.phase == "ended" or t.touching == false then
                     if t.phase == "cancelled" then valid = false end

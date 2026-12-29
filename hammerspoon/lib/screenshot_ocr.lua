@@ -45,11 +45,18 @@ local function readProgress(path)
     if not fh then
         return nil
     end
-    local last
-    for line in fh:lines() do
-        if line ~= "" then
-            last = line
+    -- 通常只需末尾 1 KiB。首行可能被截断，长记录或尾部空行时扩大范围。
+    local size = fh:seek("end")
+    local last, span = nil, 1024
+    while size and size > 0 do
+        local offset = math.max(0, size - span)
+        if not fh:seek("set", offset) then break end
+        if offset > 0 then fh:read("l") end
+        for line in fh:lines() do
+            if line ~= "" then last = line end
         end
+        if last or offset == 0 then break end
+        span = span * 2
     end
     fh:close()
     if not last then
@@ -67,11 +74,15 @@ local function startProgress(startedAt)
     local lastPhase, lastChars, shownAt = nil, -1, 0
 
     local timer = hs.timer.new(M.config.progressTick, function()
+        local now = hs.timer.secondsSinceEpoch()
+        -- 流式阶段只在允许刷新时读盘。即使关闭预览，任务退出仍由回调处理。
+        if lastPhase == "stream" and (not M.config.livePreview or now - shownAt < M.config.previewTick) then
+            return
+        end
         local record = readProgress(M.config.progressFile)
         if not record then
             return
         end
-        local now = hs.timer.secondsSinceEpoch()
 
         if record.p == "stream" then
             -- 重画提示 = 关掉旧窗口再开一个，所以最多每秒一次；只在真的多出字时才重画

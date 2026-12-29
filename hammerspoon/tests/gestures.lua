@@ -126,6 +126,16 @@ assert(not listener.active)
 btt=false
 sync()
 assert(listener.active)
+-- 无活动按压的普通移动不需要访问修饰键或左右键，但必须记住触点。
+local idle=mouse(T.gesture,0,0)
+idle.getFlags=nil
+idle.getTouches=function() return frame("began",2) end
+assert(not callback(idle))
+assert(callback(mouse(T.leftMouseDown,0,0)))
+assert(callback(mouse(T.leftMouseUp,0,0)))
+idle.getTouches=function() return frame("ended",2) end
+assert(not callback(idle))
+assert(not callback({getType=function() return T.scrollWheel end}))
 assert(not callback(mouse(T.otherMouseDown,4,0)))
 assert(not callback(mouse(T.otherMouseDown,3,0)))
 GestureConfig.button3Right=true
@@ -342,3 +352,29 @@ touches(20700,{finger(1,"stationary",-0.09),finger(2,"began"),finger(3,"began")}
 assert(click(20750,T.leftMouseDown))
 consumed,events=click(20860,T.leftMouseUp)
 assert(consumed and isClose(events))
+
+-- 蓝线只转换新增坐标，切换轨迹或清除后不能复用旧坐标。
+local writes,last=0
+local canvas=setmetatable({
+    level=function(self) return self end, clickActivating=function() end,
+    canvasMouseEvents=function() end, show=function() end, delete=function() end,
+}, {__newindex=function(_,_,v) writes=writes+1 last=v.coordinates end})
+hs.mouse={getCurrentScreen=function() return {fullFrame=function() return {x=10,y=-5} end} end}
+hs.canvas={new=function() return canvas end,windowLevels={overlay=1}}
+local trail=require("gesture_actions").trail()
+local points={{x=13,y=20},{x=21,y=9}}
+trail.update(points,1)
+local first=last[1]
+assert(writes==1 and first.x==3 and first.y==25)
+trail.update(points,1.1)
+assert(writes==1)
+points[3]={x=22,y=12}
+trail.update(points,1.2)
+assert(writes==2 and last[1]==first and last[3].x==12)
+local replacement={{x=20,y=40},{x=30,y=60},{x=31,y=61}}
+trail.update(replacement,1.3)
+assert(writes==3 and last[1].x==10)
+trail.clear()
+trail.update(replacement,1.301)
+assert(writes==4)
+trail.clear()

@@ -112,8 +112,11 @@ function M.analyze(points, minSize)
     end
     local errors = {}
     for _,t in ipairs(templates) do
-        local err = errorBetween(path,t.points,true)
-        errors[t.action] = math.min(errors[t.action] or math.huge, err)
+        -- 折返方向不符的 V 不会进入候选；字母仍需计算，供后续学习使用。
+        if t.action=="d" or t.action=="z" or (f[t.action] and clear[t.action]) then
+            local err = errorBetween(path,t.points,true)
+            errors[t.action] = math.min(errors[t.action] or math.huge, err)
+        end
     end
     for _,key in ipairs({"d","z"}) do
         if errors[key] < 0.26 then f[key] = {path=path} end

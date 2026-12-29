@@ -175,6 +175,15 @@ assert(not contacts.update({},0.02) and contacts.current(0.02)==moved)
 assert(contacts.update(renumber("ended",2,30),0.03).count==0)
 assert(not contacts.current(0.04))
 
+-- 新 ID 恰好靠近原来的另一指，但另一指仍在同一帧且 ID 不变。
+contacts.update(frame("began",2),0.05)
+local mixed=frame("moved",2)
+mixed[1].identity=42
+mixed[1].normalizedPosition.x=0.39
+local paired=contacts.update(mixed,0.06)
+assert(paired.valid and paired.points[1]==mixed[1].normalizedPosition
+    and paired.points[2]==mixed[2].normalizedPosition)
+
 s.reset()
 s.touches(frame("began",2),0)
 s.touches(renumber("moved",2,20),0.01)

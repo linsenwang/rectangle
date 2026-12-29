@@ -13,6 +13,17 @@ local capsWriterDir = downloads .. "CapsWriter-Offline"
 CONFIG_PATH = (hs.configdir or (home .. "/.hammerspoon")):gsub("/+$", "") .. "/"
 EDGEDOCK_STATE_FILE = CONFIG_PATH .. "edge_dock_state.json"
 
+-- ⌃⌥⌘ , 打开控制面板。这里的固定规则优先于面板内保存的规则。
+AppExclusionsConfig = {
+    apps = {
+        -- ["Keynote"] = true,  -- 手势、吸附、自动重排全部暂停
+        -- ["com.microsoft.rdc.macos"] = {gestures=true, snap=true, reflow=true},
+    },
+}
+
+-- 默认不采集。按 ⌃⌥⌘ . 可临时开启，设为 true 可从启动时开始统计。
+PerformanceConfig = {enabled=false, slowWindowMs=30}
+
 -- 电池菜单。首次读取沿用现有固件区间，菜单选择保存到 hs.settings。
 BatteryConfig = {
     enabled = true,
@@ -188,6 +199,11 @@ EdgeDockConfig = {
     bottomMargin = 6,   -- 底部边距（距离屏幕下边缘）
     barGap = 10,        -- 小条之间的空隙（像素）
     barRightOffset = 3, -- 小条距离屏幕右边缘的偏移（像素）
+    hoverDelay = 0,     -- 进入槽位到滑出的秒数
+    autoReopen = true,  -- 允许自动重开已关闭的应用或微信主窗口
+    appRules = {
+        -- ["WeChat"] = {hoverDelay=0.18, hideDelay=0.3, autoReopen=false},
+    },
     hideDelay = 0,      -- 鼠标离开后多久收起（秒），0表示立即收起
     showMask = false,      -- 是否显示右侧遮罩条（遮挡窗口边缘露出的一小角）
     saveWindowSize = false, -- 是否保存/强制恢复窗口大小
@@ -328,6 +344,8 @@ VerificationCodeConfig = {
     alertTimeout = 3,     -- 弹窗显示时长（秒）
     dedupeSeconds = 30,   -- 同一验证码在此时间内重复出现时不再复制
     autoPaste = true,     -- 复制后直接按 Cmd+V 粘贴到前台应用（false 则只复制）
+    -- nil 使用控制面板的白名单设置（初始不限制）。{} 只复制，指定表时由此处管理。
+    pasteAllowlist = nil, -- 例如 {["com.apple.Safari"]=true}，按精确 bundle ID 匹配
     pasteDelay = 0,     -- 自动粘贴前等待的秒数（等剪贴板写入、横幅事件结束）
     -- 只在焦点是输入框时粘贴，避免把验证码打进密码框、按钮等位置
     pasteOnlyInTextFields = true,

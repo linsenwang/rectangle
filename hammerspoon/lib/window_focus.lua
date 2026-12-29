@@ -45,7 +45,7 @@ function pickWeChatMainWindow(app, candidateWin)
     -- 未被 Edge Dock 隐藏、没被藏到屏幕外、尺寸正常。
     -- 注意：这里不按标题否定窗口——文章窗口和搜索窗口同名，按标题否定会把用户正在调整的
     -- 文章窗口换成公众号窗口，导致这两个窗口无法区分
-    local function isUsableWindow(win)
+    local function usableFrame(win)
         if not win then return false end
 
         local wid = win:id()
@@ -70,12 +70,12 @@ function pickWeChatMainWindow(app, candidateWin)
             end
         end
 
-        return true
+        return frame
     end
 
     -- 候选窗口本身可用就直接用：用户聚焦哪个微信窗口就操作哪个，
     -- 这样文章窗口、公众号窗口、聊天窗口才能各自独立调整位置
-    if isUsableWindow(candidateWin) then
+    if usableFrame(candidateWin) then
         return candidateWin
     end
 
@@ -86,10 +86,10 @@ function pickWeChatMainWindow(app, candidateWin)
     local bestOther = nil
 
     for _, win in ipairs(allWindows) do
-        if isUsableWindow(win) then
+        local frame = usableFrame(win)
+        if frame then
             local title = win:title() or ""
-            local frame = win:frame()
-            local area = frame and (frame.w * frame.h) or 0
+            local area = frame.w * frame.h
 
             if not searchTitles[title] then
                 if WECHAT_MAIN_TITLES[title] then
@@ -125,24 +125,34 @@ function findWeChatMainWindow()
     local best = nil
     local bestArea = -1
 
-    for _, win in ipairs(hs.window.allWindows()) do
-        local okApp, app = pcall(function() return win:application() end)
-        if okApp and app then
-            local okBundle, winBundle = pcall(function() return app:bundleID() end)
-            local okStd, standard = pcall(function() return win:isStandard() end)
-            local title = win:title() or ""
-            if okBundle and winBundle == WECHAT_BUNDLE_ID and okStd and standard and WECHAT_MAIN_TITLES[title] then
-                local area = 0
-                pcall(function()
-                    local f = win:frame()
-                    area = (f and f.w * f.h) or 0
-                end)
-                if area > bestArea then
-                    bestArea = area
-                    best = win
-                end
-            end
+    local function consider(win)
+        if not win:isStandard() or not WECHAT_MAIN_TITLES[win:title()] then return end
+        local ok, frame = pcall(function() return win:frame() end)
+        local area = ok and frame and frame.w * frame.h or 0
+        if area > bestArea then
+            bestArea = area
+            best = win
         end
+    end
+
+    -- 重连时可能连续查找多次，只枚举对应 bundle 的窗口。旧版 API 或枚举异常时兜底。
+    local ok, apps = pcall(hs.application.applicationsForBundleID, WECHAT_BUNDLE_ID)
+    if ok and apps then
+        for _, app in ipairs(apps) do
+            local read, windows = pcall(function() return app:allWindows() end)
+            if not read or not windows then
+                ok = false
+                break
+            end
+            for _, win in ipairs(windows) do pcall(consider, win) end
+        end
+        if ok then return best end
+    end
+    for _, win in ipairs(hs.window.allWindows()) do
+        pcall(function()
+            local app = win:application()
+            if app and app:bundleID() == WECHAT_BUNDLE_ID then consider(win) end
+        end)
     end
 
     return best

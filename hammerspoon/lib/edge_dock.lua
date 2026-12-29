@@ -52,14 +52,45 @@ local function updateValidationTimer()
     end
 end
 
+-- 仅按已记录的应用名取配置，未指定的字段继承全局值，保留 false 和 0。
+local function ruleValue(appName, key)
+    local config = EdgeDock.config
+    local rules = config.appRules
+    local rule = rules and rules[appName]
+    if not rule and rules and rules.WeChat and isWeChatAppName(appName) then rule = rules.WeChat end
+    if rule and rule[key] ~= nil then return rule[key] end
+    return config[key]
+end
+
+function EdgeDock.autoReopenEnabled(appName)
+    return ruleValue(appName, "autoReopen") ~= false
+end
+
 function EdgeDock.cancelHide(slot)
-    if not slot then return end
+    if not slot or not slot.hideTimer then return end
     async.cancel(slot.hideTimer)
     slot.hideTimer = nil
 end
 
+local function cancelHover(slot)
+    if not slot or not slot.hoverTimer then return end
+    async.cancel(slot.hoverTimer)
+    slot.hoverTimer = nil
+end
+
+function EdgeDock.cancelPointerTimers(slot)
+    cancelHover(slot)
+    EdgeDock.cancelHide(slot)
+end
+
+local function cancelAllPointerTimers()
+    for _, slot in pairs(EdgeDock.slots) do EdgeDock.cancelPointerTimers(slot) end
+end
+
 function EdgeDock.setSlot(index, slot)
-    EdgeDock.cancelHide(EdgeDock.slots[index])
+    local previous = EdgeDock.slots[index]
+    EdgeDock.cancelPointerTimers(previous)
+    if previous and previous.reopening then EdgeDock.stopWeChatReopenWait() end
     EdgeDock.slots[index] = slot
     updateValidationTimer()
 end
@@ -69,15 +100,39 @@ require("edge_dock_match")(EdgeDock)
 require("edge_dock_windows")(EdgeDock)
 require("edge_dock_state")(EdgeDock)
 
+-- 到期时再次按实际指针位置判断，覆盖拖动、屏幕边界变化等没有 mouseMoved 的情况。
+function EdgeDock.isMouseOverSlot(index)
+    local pos = hs.mouse.absolutePosition()
+    local screen, id = EdgeDock.screenAtPoint(pos.x, pos.y)
+    if not screen or id ~= EdgeDock.currentBarScreenId then return false end
+    local x, y, _, h = EdgeDock.getSlotPosition(index, screen)
+    local r = EdgeDock.config.triggerRange
+    return pos.x >= x - r.leftExtend and pos.x <= screen.x + screen.w + r.rightExtend
+        and pos.y >= y - r.topExtend and pos.y <= y + h + r.bottomExtend
+end
+
+-- 仅进入或离开时创建定时器；同一槽位在等待期间可能被移除或重连到另一扇窗口。
+local function schedulePointerTimer(index, slot, key, delay)
+    local win, winId = slot.win, slot.winId
+    local timer
+    timer = after(delay, function()
+        if slot[key] ~= timer then return end
+        slot[key] = nil
+        if EdgeDock.slots[index] ~= slot or slot.win ~= win or slot.winId ~= winId then return end
+        if key == "hoverTimer" then
+            if not slot.isShowing and EdgeDock.isMouseOverSlot(index) then EdgeDock.peekWindow(index) end
+        elseif slot.isShowing and not slot.centeredPaused then
+            EdgeDock.hideWindow(index)
+        end
+    end)
+    slot[key] = timer
+end
+
 -- 鼠标移动监听（仅用于悬停检测，不拦截事件）
 EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, function(e)
-    local now = hs.timer.secondsSinceEpoch()
-    EdgeDock.lastMouseMoveTime = now
-    -- 居中/贴边检测节流：约 200ms 一次，避免高频 AX 调用
-    local checkFrame = now - (EdgeDock.lastCenteredCheck or 0) >= 0.2
-    if checkFrame then
-        EdgeDock.lastCenteredCheck = now
-    end
+    if EdgeDock.isSystemSleeping or EdgeDock.isScreenLocked then return false end
+    -- 单屏空槽时无需取鼠标坐标。多屏仍然要让小条跟随鼠标。
+    if not next(EdgeDock.slots) and EdgeDock.screenCache and #EdgeDock.screenCache == 1 then return false end
 
     local mousePos = e:location()
     local r = EdgeDock.config.triggerRange
@@ -85,16 +140,13 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
 
     -- 屏幕按坐标从缓存查（不调 hs.mouse.getCurrentScreen/screen:frame，两者合计约 57 µs）
     local screen, screenId = EdgeDock.screenAtPoint(mousePos.x, mousePos.y)
-    if not screen then
-        EdgeDock.refreshScreenCache()
-        screen, screenId = EdgeDock.screenAtPoint(mousePos.x, mousePos.y)
-    end
     if not screen then return false end
 
     -- 检测屏幕变化，如果鼠标移动到了不同屏幕，重新定位小条
     if EdgeDock.currentBarScreenId == nil then
         EdgeDock.currentBarScreenId = screenId
     elseif EdgeDock.currentBarScreenId ~= screenId then
+        cancelAllPointerTimers()
         EdgeDock.currentBarScreenId = screenId
         -- 排列/分辨率可能刚变过：先重建缓存，再用新几何
         EdgeDock.refreshScreenCache()
@@ -116,31 +168,54 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
     end
 
     -- 每个事件只算一次槽位几何（原先是每个槽位每次事件重复计算 getSlotPosition/getBarHeight）
-    local barHeight = EdgeDock.getBarHeight(screen)
-    local startY = screen.y + EdgeDock.config.topMargin
-    local slotX = screen.x + screen.w - EdgeDock.config.barWidth - (EdgeDock.config.barRightOffset or 5)
+    if not next(EdgeDock.slots) then return false end
     local rightEdge = screen.x + screen.w
-    local slotStep = barHeight + EdgeDock.config.barGap
+    local slotX = rightEdge - EdgeDock.config.barWidth - (EdgeDock.config.barRightOffset or 5)
+    local nearEdge = mousePos.x >= slotX - r.leftExtend and mousePos.x <= rightEdge + r.rightExtend
+    local barHeight, startY, slotStep, checkFrame
 
     -- 悬停检测
     for i = 1, maxSlots do
         local slot = EdgeDock.slots[i]
         if not slot then goto continue end
+        if not nearEdge and not slot.isShowing then
+            if slot.hoverTimer then cancelHover(slot) end
+            goto continue
+        end
 
+        if not barHeight then
+            barHeight = EdgeDock.getBarHeight(screen)
+            startY = screen.y + EdgeDock.config.topMargin
+            slotStep = barHeight + EdgeDock.config.barGap
+        end
         local sy = startY + (i - 1) * slotStep
         -- 扩大检测区域：屏幕右边缘附近都能触发
-        local inSlotArea = mousePos.x >= slotX - r.leftExtend and mousePos.x <= rightEdge + r.rightExtend
-                          and mousePos.y >= sy - r.topExtend and mousePos.y <= sy + barHeight + r.bottomExtend
+        local inSlotArea = nearEdge and mousePos.y >= sy - r.topExtend and mousePos.y <= sy + barHeight + r.bottomExtend
 
         -- 检测是否在槽位区域 - 显示窗口
-        if inSlotArea and not slot.isShowing then
-            EdgeDock.peekWindow(i)
+        if not inSlotArea then
+            if slot.hoverTimer then cancelHover(slot) end
+        elseif not slot.isShowing and not slot.hoverTimer and not slot.reopening then
+            local delay = ruleValue(slot.appName, "hoverDelay") or 0
+            if delay > 0 then
+                schedulePointerTimer(i, slot, "hoverTimer", delay)
+            else
+                EdgeDock.peekWindow(i)
+            end
+        end
+        if not slot.isShowing then goto continue end
+        -- 仅窗口滑出时才读取时钟，同一事件的所有槽位共用一次。
+        if checkFrame == nil then
+            local now = hs.timer.secondsSinceEpoch()
+            checkFrame = now - (EdgeDock.lastCenteredCheck or 0) >= 0.2
+            if checkFrame then EdgeDock.lastCenteredCheck = now end
         end
 
         -- 窗口显示期间被关闭：鼠标停在 bar 上也要立即发现并重开，
         -- 不必等 5 秒一次的校验定时器（这里约 200ms 检查一次）
         -- 判活只用缓存对象（约 60 µs），不能调 hs.window.get(id)（30-40 ms）
         if slot.isShowing and checkFrame and not EdgeDock.isSlotWindowAlive(slot) then
+            EdgeDock.cancelPointerTimers(slot)
             slot.isShowing = false
             if EdgeDock.recoverSlotWindow then
                 EdgeDock.recoverSlotWindow(i)
@@ -156,10 +231,11 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
 
             -- 检测窗口是否被居中（用户手动居中后需要暂停移出检测）
             -- 节流：约 200ms 检查一次，避免高频 AX 调用
+            local currentFrame
             if checkFrame and not slot.centeredPaused then
                 local win = slot.win
                 if win then
-                    local currentFrame = win:frame()
+                    currentFrame = win:frame()
                     if currentFrame then
                         -- 记录窗口当前尺寸（saveWindowSize=false 时允许用户调整大小）
                         if not EdgeDock.config.saveWindowSize and currentFrame.w > 0 and currentFrame.h > 0 then
@@ -171,7 +247,7 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
                         if math.abs(currentFrame.x - showX) > 100 then
                             -- 窗口位置偏离贴边位置超过100像素，可能是被居中了
                             -- 检查是否确实在屏幕中央附近
-                            if EdgeDock.isWindowCentered(win, screen) then
+                            if EdgeDock.isWindowCentered(win, screen, currentFrame) then
                                 slot.centeredPaused = true
                                 slot.wasMouseInWindow = false  -- 重置鼠标状态
                                 log("槽位 %d 检测到窗口被居中，暂停移出检测", i)
@@ -189,7 +265,7 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
                 if checkFrame and slot.centeredPaused then
                     local win = slot.win
                     if win then
-                        local currentFrame = win:frame()
+                        currentFrame = currentFrame or win:frame()
                         if currentFrame then
                             -- 检查窗口是否在贴边位置（靠右）
                             local winW = EdgeDock.getSlotSize(slot)
@@ -214,10 +290,7 @@ EdgeDock.mouseWatcher = hs.eventtap.new({hs.eventtap.event.types.mouseMoved}, fu
                 else
                     -- 正常检测：启动隐藏计时器
                     if not slot.hideTimer then
-                        slot.hideTimer = after(EdgeDock.config.hideDelay, function()
-                            slot.hideTimer = nil
-                            if EdgeDock.slots[i] == slot then EdgeDock.hideWindow(i) end
-                        end)
+                        schedulePointerTimer(i, slot, "hideTimer", ruleValue(slot.appName, "hideDelay") or 0)
                     end
                 end
             else
@@ -278,6 +351,7 @@ function EdgeDock.refreshDisplay()
     async.cancel(screenTimer)
     screenTimer = nil
     if not session then return end
+    cancelAllPointerTimers()
     EdgeDock.refreshScreenCache()
     local screen = EdgeDock.getCurrentScreenObject()
     if not screen then return end
@@ -287,6 +361,7 @@ function EdgeDock.refreshDisplay()
 end
 
 EdgeDock.screenWatcher = hs.screen.watcher.new(function()
+    cancelAllPointerTimers()
     async.cancel(screenTimer)
     screenTimer = after(0.3, EdgeDock.refreshDisplay)
 end)
@@ -391,6 +466,7 @@ EdgeDock.caffeinateWatcher = hs.caffeinate.watcher.new(function(eventType)
         updateValidationTimer()
     elseif eventType == hs.caffeinate.watcher.systemWillSleep then
         EdgeDock.isSystemSleeping = true
+        cancelAllPointerTimers()
         logPower("系统即将休眠")
         logPower("当前槽位状态")
         for i = 1, EdgeDock.config.maxSlots do
@@ -411,6 +487,7 @@ EdgeDock.caffeinateWatcher = hs.caffeinate.watcher.new(function(eventType)
         updateValidationTimer()
     elseif eventType == hs.caffeinate.watcher.screensDidLock then
         EdgeDock.isScreenLocked = true
+        cancelAllPointerTimers()
         updateValidationTimer()
         logPower("屏幕已锁定")
     elseif eventType == hs.caffeinate.watcher.screensDidUnlock then
@@ -436,11 +513,10 @@ end, "AppleInterfaceThemeChangedNotification")
 function EdgeDock.start()
     if session then return end
     session = {}
+    -- 启动恢复和鼠标回调共用屏幕缓存。
+    EdgeDock.refreshScreenCache()
     -- 先恢复可能被之前实例藏起来的窗口（这些不在状态文件中）
     EdgeDock.recoverHiddenWindows()
-
-    -- 屏幕缓存要在监听器之前建好，鼠标回调里只做内存查表
-    EdgeDock.refreshScreenCache()
 
     -- 启动监听器（在恢复状态前启动，以便恢复后的窗口能被正确处理）
     EdgeDock.mouseWatcher:start()
@@ -469,17 +545,19 @@ function EdgeDock.start()
         -- 判活走缓存对象（hs.window.get 每次 30-40 ms）
         local allAbnormal = true
         local hasAnyWindow = false
+        local checked = {}
         for i = 1, EdgeDock.config.maxSlots do
             local slot = EdgeDock.slots[i]
             if slot and slot.winId and slot.winId ~= 0 then
-                if not EdgeDock.isSlotWindowAlive(slot) then
+                local alive, standard = EdgeDock.isSlotWindowAlive(slot)
+                checked[i] = alive
+                if not alive then
                     -- 窗口已经没了：正常进入验证/清理流程
                     allAbnormal = false
                     break
                 end
                 hasAnyWindow = true
-                local ok, standard = pcall(function() return slot.win:isStandard() end)
-                if not ok or standard then
+                if standard then
                     allAbnormal = false
                     break
                 end
@@ -494,11 +572,13 @@ function EdgeDock.start()
             local slot = EdgeDock.slots[i]
             if slot then
                 -- 缓存仍有效时，跳过枚举所有应用和窗口。
-                if EdgeDock.isSlotWindowAlive(slot) then
+                local alive = checked[i]
+                if alive == nil then alive = EdgeDock.isSlotWindowAlive(slot) end
+                if alive then
                     slot.failCount = 0
                     goto continue_slot
                 end
-                local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
+                local app, win = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
                 if not app then
                     -- 应用已关闭，尝试通过 bundle ID 查找
                     local bundleID = EdgeDock.bundleMap[slot.appName]
@@ -516,7 +596,7 @@ function EdgeDock.start()
                 end
 
                 -- 应用还在运行，使用 validateSlot 进行验证
-                local validSlot = EdgeDock.validateSlot(i)
+                local validSlot = EdgeDock.validateSlot(i, app, win)
                 if not validSlot then
                     -- 验证失败，检查是否是窗口异常状态（如 winId=0 或窗口非标准）
                     -- 如果是异常状态，不增加失败计数，等待窗口恢复
@@ -538,11 +618,8 @@ function EdgeDock.start()
                             end
                         else
                             -- 检查3: 没有缓存对象但应用还在运行（可能是暂时的）
-                            local app = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle)
-                            if app then
-                                isAbnormalState = true
-                                logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 应用还在但窗口对象缺失，可能是临时状态，跳过")
-                            end
+                            isAbnormalState = true
+                            logTimer("槽位 " .. i .. " " .. (slot.appName or "unknown") .. " 应用还在但窗口对象缺失，可能是临时状态，跳过")
                         end
                     end
 
@@ -608,13 +685,7 @@ function EdgeDock.stop()
     end
 
     -- 清理小条 canvas，防止内存泄漏
-    for _, bar in ipairs(EdgeDock.bars) do
-        if bar and bar.canvas then
-            bar.canvas:delete()
-        end
-    end
-    EdgeDock.bars = {}
-    EdgeDock.currentBarScreenId = nil
+    EdgeDock.clearBars()
     EdgeDock.screenCache = nil
 
     if EdgeDock.mask then
