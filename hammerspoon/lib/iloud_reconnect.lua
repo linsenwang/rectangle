@@ -40,27 +40,29 @@ local config = {
 local async = AutoPolicy.async
 local run, after = async.run, async.after
 
-local function findDevice()
+-- CoreAudio 切换设备时可能暂时读不到列表或名称。未知不代表设备已断开。
+local function devicePresent()
     local ok, devices = pcall(function() return hs.audiodevice.allOutputDevices() end)
-    if not ok or not devices then return nil end
+    if not ok or type(devices) ~= "table" then return nil end
+    local complete = true
     for _, device in ipairs(devices) do
         local okName, name = pcall(function() return device:name() end)
-        if okName and name and name:find(config.namePattern) then
-            return device
+        if not okName or type(name) ~= "string" or name == "" then
+            complete = false
+        elseif name:find(config.namePattern) then
+            return true
         end
     end
-    return nil
+    if complete then return false end
 end
 
 -- ============================================
 -- 断开重连
 -- ============================================
 
-local state = {
-    present = false,
-    busy = false,
-    lastFixAt = 0,
-}
+-- 重建监听器时允许已发出的断开继续完成重连，共用忙碌和冷却状态。
+local state = IloudReconnect._state or {busy = false, lastFixAt = 0}
+IloudReconnect._state = state
 
 local function connect(attemptsLeft)
     run(config.blueutil, {"--connect", config.address}, function(code, out, err)
@@ -118,11 +120,15 @@ end
 
 local watcher = hs.audiodevice.watcher
 if IloudReconnect.stopWatching then IloudReconnect.stopWatching() end
+local stopped, sleeping = false, false
 
 local function checkDevice()
-    local present = findDevice() ~= nil
-    if present == state.present then return end
+    if stopped or sleeping then return end
+    local present = devicePresent()
+    if present == nil or present == state.present then return end
+    local previous = state.present
     state.present = present
+    if previous == nil then return end  -- 启动时查询失败，首次有效结果只作为基准。
     async.cancel(IloudReconnect.pendingAction)
     IloudReconnect.pendingAction = nil
     if not present then
@@ -131,28 +137,64 @@ local function checkDevice()
     end
     if state.busy then return end
     log("iLoud 输出设备已出现，准备由 Mac 侧重连")
-    IloudReconnect.pendingAction = after(config.actionDelay, function()
+    -- 只给已确认的新连接补查一次。启动时已连接的音箱不走这里。
+    local retried = false
+    local function confirm()
         IloudReconnect.pendingAction = nil
-        if state.busy or not findDevice() then return end
-        reconnect("新连接", false)
-    end)
+        if stopped or sleeping or state.busy then return end
+        local ready = devicePresent()
+        if ready == nil then
+            if not retried then
+                retried = true
+                IloudReconnect.pendingAction = after(config.actionDelay, confirm)
+            end
+            return
+        end
+        state.present = ready
+        if ready then reconnect("新连接", false) end
+    end
+    IloudReconnect.pendingAction = after(config.actionDelay, confirm)
 end
 
 local checkTimer = hs.timer.delayed.new(0.2, checkDevice)
 local function deviceChanged(event)
+    if stopped or sleeping then return end
     if event == "dev#" or event == "dOut" or event == "sOut" then checkTimer:start() end
 end
 
 function IloudReconnect.stopWatching()
+    if stopped then return end
+    stopped = true
     if IloudReconnect.watching then watcher.setCallback(nil) end
+    if IloudReconnect.powerWatcher then
+        IloudReconnect.powerWatcher:stop()
+        IloudReconnect.powerWatcher = nil
+    end
     checkTimer:stop()
     async.cancel(IloudReconnect.pollTimer)
     async.cancel(IloudReconnect.pendingAction)
     IloudReconnect.watching, IloudReconnect.pollTimer, IloudReconnect.pendingAction = false, nil, nil
 end
 
+-- 休眠时放弃尚未执行的断开。已经断开的音箱继续完成重连。
+local power = hs.caffeinate and hs.caffeinate.watcher
+if power then
+    IloudReconnect.powerWatcher = power.new(function(event)
+        if stopped then return end
+        if event == power.systemWillSleep then
+            sleeping = true
+            checkTimer:stop()
+            async.cancel(IloudReconnect.pendingAction)
+            IloudReconnect.pendingAction = nil
+        elseif event == power.systemDidWake then
+            sleeping = false
+            checkTimer:start()
+        end
+    end):start()
+end
+
 -- 启动时已经在连的不动它，避免每次重载配置都断一次。
-state.present = findDevice() ~= nil
+state.present = devicePresent()
 if watcher and not watcher.isRunning() then
     watcher.setCallback(deviceChanged)
     watcher.start()

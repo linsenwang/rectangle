@@ -146,4 +146,15 @@ reload()
 assert(not saved.excluded[safari.bundle] and not next(settings.read(safari).excluded))
 assert(not saved.dock.Safari and settings.read(safari).dock.autoReopen and not settings.read(safari).dock.custom)
 assert(settings.read(wechat).dock.hideDelay == 0.4)
+
+-- 重载不发布异常字段。保留有效的 0 和 false，后续编辑也不能带回坏值。
+saved.dock.Safari = {hoverDelay="1",hideDelay=0,autoReopen=false}
+saved.dock.Notes = {hoverDelay=-1,hideDelay=math.huge,autoReopen="false"}
+reload()
+local clean = settings.read(safari).dock
+assert(clean.hoverDelay==0.1 and clean.hideDelay==0 and not clean.autoReopen)
+assert(saved.dock.Safari.hoverDelay=="1" and not EdgeDockConfig.appRules.Notes)
+assert(change(safari,"dock","hideDelay",0.05))
+assert(saved.dock.Safari.hoverDelay==nil and EdgeDockConfig.appRules.Safari.autoReopen==false)
+assert(change(notes,"resetDock") and not saved.dock.Notes)
 print("control_settings OK")

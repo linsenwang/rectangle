@@ -15,7 +15,11 @@ end
 function WorkspaceLayout.save(name)
     local path = layoutFilePath(name)
     if not path then return false end
-    local layout = Snapshot.capture()
+    local layout, problem = Snapshot.capture()
+    if not layout then
+        notify("布局保存失败", problem)
+        return false
+    end
     local saved, err = StateFile.write(path, layout)
     if not saved then
         notify("布局保存失败", err)
@@ -38,7 +42,12 @@ function WorkspaceLayout.restore(name)
         end
         WorkspaceLayout.savedLayouts[name] = layout
     end
-    local count = Snapshot.restore(layout, hs.screen.allScreens(), "workspace")
+    local screens = Snapshot.currentScreens()
+    if not screens then
+        notify("布局恢复失败", "未找到显示器")
+        return false
+    end
+    local count = Snapshot.restore(layout, screens, "workspace")
     notify("布局恢复", string.format("%s (%d/%d 个窗口)", name, count, #layout))
     return count > 0
 end

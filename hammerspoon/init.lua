@@ -86,26 +86,38 @@ loadModule("control_center")                        -- 控制面板与性能监�
 -- 屏幕信息查看（用于配置显示器边距）
 -- ============================================
 
+local function screenDetail(screen, i)
+    local frame, id = screen:frame(), screen:id()
+    if frame and id then
+        return string.format("屏幕 %d %s  %.0f × %.0f  ID %d  screen_%d",
+            i, screen:name() or "未知", frame.w, frame.h, id, id)
+    end
+end
+
 -- 显示当前所有屏幕的信息（Ctrl+Opt+Cmd+I）
 local function showScreenInfo()
     local info = {}
-    for i, screen in ipairs(hs.screen.allScreens()) do
-        local frame = screen:frame()
-        info[#info + 1] = string.format("屏幕 %d %s  %.0f × %.0f  ID %d  screen_%d",
-            i, screen:name() or "未知", frame.w, frame.h, screen:id(), screen:id())
+    local read, screens = pcall(hs.screen.allScreens)
+    for i, screen in ipairs(read and screens or {}) do
+        local ok, detail = pcall(screenDetail, screen, i)
+        if ok and detail then info[#info + 1] = detail end
     end
 
     local win = hs.window.focusedWindow()
     if win then
-        local screen, app = win:screen(), win:application()
-        local m = getAppMargin(win)
-        info[#info + 1] = string.format("当前窗口 %s  %s  ID %d",
-            app and app:name() or "未知", screen:name() or "未知", screen:id())
-        info[#info + 1] = string.format("边距 左 %d  右 %d  上 %d  下 %d  内 %d",
-            m.left, m.right, m.top or 0, m.bottom or 0, m.inner)
+        -- 切屏期间焦点窗口可能已关闭或暂时找不到所属屏幕。仍展示可读的屏幕列表。
+        local ok, detail = pcall(function()
+            local screen, app = win:screen(), win:application()
+            if not screen then return end
+            local m = getAppMargin(win, screen)
+            return string.format("当前窗口 %s  %s  ID %d\n边距 左 %d  右 %d  上 %d  下 %d  内 %d",
+                app and app:name() or "未知", screen:name() or "未知", screen:id(),
+                m.left, m.right, m.top or 0, m.bottom or 0, m.inner)
+        end)
+        if ok and detail then info[#info+1] = detail end
     end
 
-    local msg = table.concat(info, "\n")
+    local msg = #info > 0 and table.concat(info, "\n") or "显示器暂未就绪"
     Alert.show(msg, { timeout = 4, align = "left" })
     logScreen(msg)
 end
@@ -125,15 +137,15 @@ Preflight.report(problems)
 
 -- 控制台里用 ReloadChecked() 重载：语法有问题就弹窗，不重载
 _G.ReloadChecked = function()
-    local errors = Preflight.check()
-    if #errors > 0 then
-        Preflight.report(errors)
-        return
-    end
     local writer = package.loaded.capswriter
     if writer and writer.isCapturing() then
         log("正在听写，已跳过配置重载")
         return false
+    end
+    local errors = Preflight.check()
+    if #errors > 0 then
+        Preflight.report(errors)
+        return
     end
     hs.reload()
 end

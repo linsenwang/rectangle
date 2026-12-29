@@ -21,8 +21,11 @@ function M.new(cfg)
             return false, frame
         end
         if not tap then tap = {start=now, origins={}, count=0} end
-        if blocked or buttonDown or not frame.valid or now-tap.start > cfg.tapSeconds then
-            cancel()
+        if tap.cancelled or blocked or buttonDown or not frame.valid or frame.count > 3
+            or now-tap.start > cfg.tapSeconds then
+            -- 取消后仍由 contacts 更新触点，直到全部抬起，无需再逐指检查位移。
+            if frame.count == 0 then tap = nil else tap.cancelled = true end
+            return false, frame
         end
         for _,t in ipairs(touches) do
             if t.phase == "began" and t.identity then
@@ -31,10 +34,12 @@ function M.new(cfg)
                 tap.count = tap.count + 1
             end
         end
+        -- 非空帧是完整快照。遗漏抬指时不能把先后两组手指拼成一次轻触。
+        if frame.count == 3 and tap.count == 3 then tap.complete = true end
         if next(frame.ended) then tap.releasing = true end
         if Contacts.moved(tap.origins, frame, cfg.tapMovement) then cancel() end
         if frame.count > 0 then return false, frame end
-        local matched = not tap.cancelled and tap.count == 3
+        local matched = not tap.cancelled and tap.count == 3 and tap.complete == true
         tap = nil
         return matched, frame
     end

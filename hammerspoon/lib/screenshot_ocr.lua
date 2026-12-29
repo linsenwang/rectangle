@@ -8,6 +8,7 @@
 -- ============================================
 
 local Feedback = require("feedback")
+local Paste = require("paste_guard")
 local log = Feedback.logger("ScreenshotOCR")
 
 local M = {}
@@ -18,7 +19,7 @@ M.config = {
     key = Shortcuts.get("ocr").key,
     script       = os.getenv("HOME") .. "/Downloads/local_ocr/ocr",   -- 拉框截图 + 识别
     extraArgs    = "--no-notify",                                     -- 提示交给统一弹窗，不再叠系统通知
-    autoPaste    = false,                                              -- 识别成功后自动按 ⌘V 粘到当前焦点
+    autoPaste    = false,                                              -- 识别成功且仍在原窗口时自动按 ⌘V
     alertTimeout = 3.0,                                               -- 结果提示时长（秒）
     previewLen   = 160,                                               -- 提示里预览多少字符
     progressFile = "/tmp/ocr_shot_progress.jsonl",                    -- 识别进度文件
@@ -29,6 +30,7 @@ M.config = {
 
 -- 内部状态
 local running = false            -- 同一时间只允许跑一次
+local generation = 0             -- 新截图作废上一轮尚未执行的自动粘贴
 
 -- 显示提示（顶部贴边；同通道新提示自动顶掉旧的，避免重叠）
 local function showAlert(icon, message, timeout, detail)
@@ -40,13 +42,18 @@ local function showAlert(icon, message, timeout, detail)
 end
 
 -- 读进度文件的最后一条记录（ocrmd.py 每行写一个 JSON）
-local function readProgress(path)
+local function readProgress(path, previousSize)
     local fh = io.open(path, "r")
     if not fh then
         return nil
     end
     -- 通常只需末尾 1 KiB。首行可能被截断，长记录或尾部空行时扩大范围。
     local size = fh:seek("end")
+    -- 进度按行追加，等待模型时不重复读取、解码同一条记录。
+    if size == previousSize then
+        fh:close()
+        return nil, size
+    end
     local last, span = nil, 1024
     while size and size > 0 do
         local offset = math.max(0, size - span)
@@ -60,48 +67,59 @@ local function readProgress(path)
     end
     fh:close()
     if not last then
-        return nil
+        return nil, size
     end
     local ok, record = pcall(hs.json.decode, last)
     if ok and type(record) == "table" then
-        return record
+        return record, size
     end
-    return nil
+    return nil, size
 end
 
 -- 等待期间盯着进度文件，把「识别中」以及模型正在吐的字显示出来
-local function startProgress(startedAt)
-    local lastPhase, lastChars, shownAt = nil, -1, 0
+local function startProgress(path, startedAt)
+    local lastPhase, lastChars, shownAt, lastSize
+    local timer
+    local function stop()
+        if timer then timer:stop() end
+        timer = nil
+    end
 
-    local timer = hs.timer.new(M.config.progressTick, function()
+    timer = hs.timer.new(M.config.progressTick, function()
+        if not timer then return end
         local now = hs.timer.secondsSinceEpoch()
-        -- 流式阶段只在允许刷新时读盘。即使关闭预览，任务退出仍由回调处理。
-        if lastPhase == "stream" and (not M.config.livePreview or now - shownAt < M.config.previewTick) then
-            return
-        end
-        local record = readProgress(M.config.progressFile)
+        if shownAt and now - shownAt < M.config.previewTick then return end
+        local record
+        record, lastSize = readProgress(path, lastSize)
         if not record then
             return
         end
 
         if record.p == "stream" then
             -- 重画提示 = 关掉旧窗口再开一个，所以最多每秒一次；只在真的多出字时才重画
-            local chars = math.floor(record.n or 0)
-            if M.config.livePreview and chars ~= lastChars
-                and now - shownAt >= M.config.previewTick then
+            local chars = math.tointeger(record.n)
+            if M.config.livePreview and chars and chars >= 0 and chars ~= lastChars then
                 shownAt = now
                 lastChars = chars
                 showAlert("⏳", string.format("识别中… %.1f 秒 %d 字", now - startedAt, chars),
-                    30, Feedback.preview(record.tail or "", 70))
+                    30, Feedback.preview(type(record.tail) == "string" and record.tail or "", 70))
             end
         elseif record.p == "scanning" and lastPhase ~= "scanning" and lastPhase ~= "stream" then
             shownAt = now
             showAlert("⏳", "识别中…", 30)
         end
         lastPhase = record.p
+        -- 关闭预览时给出识别提示后即可停表，最终结果由任务回调处理。
+        if not M.config.livePreview and (lastPhase == "stream" or lastPhase == "scanning") then stop() end
     end)
     timer:start()
-    return timer
+    return stop
+end
+
+-- 脚本先写剪贴板再退出，回调到达前用户可能已复制其它内容。发送前同时核对内容和版本。
+local function clipboardContains(out)
+    local ok, text = pcall(hs.pasteboard.getContents)
+    return ok and type(text) == "string" and (text == out or text:gsub("%s+$", "") == out)
 end
 
 -- 拉框截图 → OCR → 剪贴板（可选自动粘贴）
@@ -111,20 +129,21 @@ local function captureAndOcr()
         return
     end
     running = true
+    generation = generation + 1
+    local request = generation
+    local target = M.config.autoPaste and Paste.capture()
 
     local progressPath = M.config.progressFile
     os.remove(progressPath)
-    local poller = startProgress(hs.timer.secondsSinceEpoch())
+    local stopProgress = startProgress(progressPath, hs.timer.secondsSinceEpoch())
 
     local command = string.format("%s %s --progress-file '%s'",
         M.config.script, M.config.extraArgs, progressPath)
 
     AutoPolicy.async.run("/bin/bash", {"-c", command}, function(exitCode, stdout, stderr)
+        if generation ~= request or not running then return end
         running = false
-        if poller then
-            poller:stop()
-            poller = nil
-        end
+        stopProgress()
         os.remove(progressPath)
 
         local out = stdout and stdout:gsub("%s+$", "") or ""
@@ -147,9 +166,23 @@ local function captureAndOcr()
         local preview = Feedback.preview(out, M.config.previewLen)
         local count = utf8.len(out) or #out
         if M.config.autoPaste then
-            -- 先发 ⌘V 再报结果；剪贴板此时已经被 ocrmd 写好，焦点也稳了
+            local revision = Paste.revision()
             AutoPolicy.async.after(0.15, function()
-                hs.eventtap.keyStroke({"cmd"}, "v")
+                if generation ~= request then return end
+                -- 读取长文本可能阻塞。读完再核对截图开始时的窗口和识别完成时的剪贴板版本。
+                local sameText = clipboardContains(out)
+                if not M.config.autoPaste or not Paste.matches(target) then
+                    showAlert("⏹", "无法确认原粘贴窗口，已跳过自动粘贴")
+                    return
+                end
+                if not sameText or not revision or Paste.revision() ~= revision then
+                    showAlert("⏹", "剪贴板已更改，已跳过自动粘贴")
+                    return
+                end
+                if not pcall(hs.eventtap.keyStroke, {"cmd"}, "v", 0, target.app) then
+                    showAlert("❌", "自动粘贴失败，结果已复制")
+                    return
+                end
                 showAlert("✅", "已粘贴", nil, preview)
                 log("已粘贴 %d 个字符", count)
             end)

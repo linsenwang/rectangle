@@ -1,4 +1,5 @@
 -- 按住快捷键显示，松开隐藏。内容来自 Shortcuts，面板不获取键盘焦点。
+local Feedback = require("feedback")
 local M = {}
 local themes = {
     light = {
@@ -181,7 +182,8 @@ end
 
 local canvas, signature
 local function show()
-    local screen = (hs.mouse.getCurrentScreen() or hs.screen.primaryScreen()):frame()
+    local screen = Feedback.pointerFrame(hs.screen.primaryScreen)
+    if not screen then return end
     local appearance, groups = Alert.appearance(), Shortcuts.help()
     local parts = {appearance, screen.w, screen.h}
     for _, group in ipairs(groups) do

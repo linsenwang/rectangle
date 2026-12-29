@@ -45,13 +45,21 @@ local M = {}
 _G.NotificationWatch = M
 
 local observer = nil         -- hs.axuielement.observer
-local ncApp = nil            -- 通知中心应用对象
 local healthTimer = nil      -- 低频健康检查定时器（可选）
 local appWatcher = nil       -- 通知中心进程重启监听
-local restartTimer = nil -- 是否有待执行的重建
+local restartTimer = nil     -- 是否有待执行的重建
 local scanTimer = nil        -- 同一批创建事件只补扫一次
-local seen = {}              -- 通知标识 -> true（已处理过）
-local seenOrder = {}         -- 通知标识，按处理顺序（用于持久化和淘汰）
+local observerGeneration, appGeneration = 0, 0
+local needsSeed = false      -- 通知中心稍后才就绪时，仍需预存已有横幅
+local seen = {}              -- 通知标识 -> true 或 "unrelated"（已确认来源无关）
+local seenOrder, oldest = {}, 1  -- 定长环形队列，写盘时还原为时间顺序
+-- AXIdentifier 可能稍后才出现，也可能暂时消失。索引只在内存中保存元素引用和去重键。
+-- byKey 用于快速查找，anonymous 单独保留每个缺少标识的元素，包括文本相同的横幅。
+local function elementIndex()
+    return {byKey = {}, anonymous = {}}
+end
+local visible, previousScan, recent = elementIndex(), elementIndex(), elementIndex()
+local recentOrder, nextRecent = {}, 1
 local stateDirty = false
 local saveTimer = nil
 local lastTriggerAt = 0
@@ -63,51 +71,51 @@ local function cfg()
     return NotificationWatchConfig or {}
 end
 
--- 读取 AX 属性，元素已销毁时返回 nil
+-- 不支持或没有值是正常缺省。其他异常不可当成缺省，否则可能误用文本哈希触发旧通知。
 local function readAttribute(el, name)
     return el:attributeValue(name)
 end
 
 local function attr(el, name)
     if not el then return nil end
-    local ok, v = pcall(readAttribute, el, name)
-    if ok then return v end
-    return nil
+    local ok, value, err = pcall(readAttribute, el, name)
+    if not ok or (err and err ~= "Accessibility API error: attribute unsupported"
+            and err ~= "Accessibility API error: no value") then return nil, true end
+    return value
 end
 
 -- 是否为通知元素（subrole 在不同系统版本上略有差异，按包含匹配）
 local function isBanner(el)
-    local sub = attr(el, "AXSubrole")
+    local sub, failed = attr(el, "AXSubrole")
+    if failed then return nil end
     if type(sub) ~= "string" then return false end
     return sub == BANNER_SUBROLE or sub:find("NotificationCenter", 1, true) ~= nil
 end
 
 -- 收集当前通知中心里的所有通知元素
-local function collectBanners()
+local function collectBanners(appEl)
     local result = {}
-    if not ncApp then
-        -- 首次调用（如启动时的 seedSeen）可能还没拿到应用对象
-        local apps = hs.application.applicationsForBundleID(NC_BUNDLE_ID)
-        ncApp = apps and apps[1] or nil
-    end
-    if not ncApp or not ncApp:isRunning() then return result end
-
-    local okApp, appEl = pcall(hs.axuielement.applicationElement, ncApp)
-    if not okApp or not appEl then return result end
 
     local function walk(el, depth)
-        if not el or depth > 8 then return end
-        if isBanner(el) then
+        if not el or depth > 8 then return true end
+        local banner = isBanner(el)
+        if banner == nil then return false end
+        if banner then
             table.insert(result, el)
-            return
+            return true
         end
-        for _, child in ipairs(attr(el, "AXChildren") or {}) do
-            walk(child, depth + 1)
+        local children, failed = attr(el, "AXChildren")
+        if failed then return false end
+        for _, child in ipairs(children or {}) do
+            if not walk(child, depth + 1) then return false end
         end
+        return true
     end
 
-    for _, win in ipairs(attr(appEl, "AXWindows") or {}) do
-        walk(win, 0)
+    local windows, failed = attr(appEl, "AXWindows")
+    if failed then return end
+    for _, win in ipairs(windows or {}) do
+        if not walk(win, 0) then return end
     end
     return result
 end
@@ -115,31 +123,23 @@ end
 -- 通知的可读文本：AXDescription（应用名, 标题, 副标题, 正文），再用标题/正文补齐
 local TEXT_FIELDS = {"AXTitle", "AXValue"}
 local function bannerText(el, desc)
-    local parts = {}
-    if type(desc) == "string" and desc ~= "" then parts[1] = desc end
+    local parts, hasValue = {desc}, false
     for _, name in ipairs(TEXT_FIELDS) do
-        local v = attr(el, name)
+        local v, failed = attr(el, name)
+        if failed then return end
         if type(v) == "string" and v ~= "" then
             table.insert(parts, v)
+            if name == "AXValue" then hasValue = v:find("%S") ~= nil end
         end
     end
-    return table.concat(parts, " ")
+    return table.concat(parts, " "), hasValue
 end
 
 -- 极少见的情况下通知没有 AXIdentifier，用文本的哈希当标识（不落明文）
 local function textKey(text)
-    local ok, digest = pcall(function() return hs.hash.md5(text) end)
+    local ok, digest = pcall(function() return hs.hash.MD5(text) end)
     if ok and digest then return "hash:" .. digest end
     return nil
-end
-
-local function bannerKey(el)
-    local id = attr(el, "AXIdentifier")
-    if type(id) == "string" and id ~= "" then return id end
-    local desc = attr(el, "AXDescription")
-    local text = bannerText(el, desc)
-    if text == "" then return nil end
-    return textKey(text), desc, text
 end
 
 -- 返回命中的关键词，未命中返回 nil
@@ -198,20 +198,51 @@ local function extractCode(text)
     return nil
 end
 
--- 通知横幅的 AXDescription 以「应用名, 标题, …」开头
-local function isFromApp(desc, names)
-    if type(desc) ~= "string" then return false end
+-- AXDescription 以「应用名, 标题, …」开头。仅有应用名时返回空串，未匹配时返回 nil。
+local function appContent(desc, names)
     for _, name in ipairs(names or {}) do
         if name ~= "" and desc:sub(1, #name) == name then
             local rest = desc:sub(#name + 1)
             -- 分隔符按完整 UTF-8 字符比较，不能只取中文逗号的首字节。
-            if rest == "" or rest:sub(1, 1) == "," or rest:sub(1, #"，") == "，"
-                or rest:match("^%s+%-%s+") then
-                return true
-            end
+            if rest == "" then return rest end
+            local content = rest:match("^,(.*)") or rest:match("^，(.*)") or rest:match("^%s+%-%s+(.*)")
+            if content then return content end
         end
     end
-    return false
+end
+
+local function known(key)
+    return seen[key] or visible.byKey[key] or previousScan.byKey[key] or recent.byKey[key]
+end
+
+-- 先筛选来源，只对目标应用读取正文。第二个返回值为 false 时，已确认这是无关应用。
+local function readBanner(el, key, seeding, knownID)
+    -- AXCreated 可能早于来源信息就绪，等后续事件再去重。
+    local desc = attr(el, "AXDescription")
+    local conf = VerificationCodeConfig or {}
+    if type(desc) ~= "string" or desc == "" then
+        if knownID then return key, conf end
+        return
+    end
+    local codeBody = conf.enabled ~= false and appContent(desc, conf.appNames)
+    local keywordBody = appContent(desc, cfg().appNames)
+    local body = codeBody or keywordBody
+    if not body then return key, false end
+    -- 从磁盘恢复的标识第一次对应到实际元素时，只需确认来源，后续缺失 ID 也能去重。
+    if knownID then return key, conf end
+
+    local text, hasValue = bannerText(el, desc)
+    if not text then return end
+    -- 不给尚无正文的占位文本去重。两个独立的横幅都可能暂时只显示「信息」。
+    local incomplete = not hasValue and not body:find("%S")
+    if not key and not incomplete then
+        key = textKey(text)
+        if not key or seeding or known(key) then return key end
+    end
+    local code = codeBody and extractCode(text)
+    local keyword = not code and keywordBody and hitKeyword(text)
+    if incomplete and not code and not keyword then return end
+    return key or textKey(text), conf, code, keyword
 end
 
 -- 自动粘贴的可用性判断 ============================================
@@ -255,26 +286,35 @@ local function pasteTarget()
     local win = app:focusedWindow()
     local id = win and win:id()
     if not id or id <= 0 then return end
+    local pid = app:pid()
+    if not pid or pid <= 0 then return end
     local el = attr(hs.axuielement.systemWideElement(), "AXFocusedUIElement")
-    if not el or el:pid() ~= app:pid() then return end
-    if attr(el, "AXSubrole") == "AXSecureTextField" or attr(el, "AXEnabled") == false then return end
+    if not el or el:pid() ~= pid then return end
+    local role, roleFailed = attr(el, "AXSubrole")
+    local enabled, enabledFailed = attr(el, "AXEnabled")
+    if roleFailed or enabledFailed or role == "AXSecureTextField" or enabled == false then return end
     if conf.pasteOnlyInTextFields ~= false and not EDITABLE_ROLES[attr(el, "AXRole")] then return end
-    return {app = app, bundleID = bundleID, pid = app:pid(), window = id, field = el}
+    local revision = hs.pasteboard.changeCount()
+    if type(revision) ~= "number" then return end
+    return {app = app, bundleID = bundleID, pid = pid, window = id, field = el, revision = revision}
+end
+
+local function canStillPaste(target, code)
+    local current = pasteTarget()
+    return current and current.bundleID == target.bundleID and current.pid == target.pid
+        and current.window == target.window and current.field == target.field
+        and current.revision == target.revision and hs.pasteboard.getContents() == code
 end
 
 local function pasteAndNotify(code, conf)
     local ok, target = pcall(pasteTarget)
-    local revision = ok and target and hs.pasteboard.changeCount()
     Feedback.show("✅", code, { channel = "verification-code", timeout = conf.alertTimeout or 3 })
     if not ok or not target then return end
 
     pasteTimer = async.after(conf.pasteDelay or 0.3, function()
         pasteTimer = nil
-        local valid, current = pcall(pasteTarget)
-        if not valid or not current or current.bundleID ~= target.bundleID
-            or current.pid ~= target.pid or current.window ~= target.window
-            or current.field ~= target.field or hs.pasteboard.changeCount() ~= revision
-            or hs.pasteboard.getContents() ~= code then
+        local valid, matches = pcall(canStillPaste, target, code)
+        if not valid or not matches then
             log("粘贴条件已变化，取消自动粘贴")
             return
         end
@@ -286,27 +326,22 @@ end
 local lastCopiedCode = nil
 local lastCopiedAt = 0
 
--- 返回 true 表示这条通知已按验证码处理（不再走签到关键词）
-local function handleVerificationCode(conf, text)
-    local code = extractCode(text)
-    if not code then return false end
-
+local function handleVerificationCode(conf, code)
     local now = hs.timer.secondsSinceEpoch()
     if code == lastCopiedCode and now - lastCopiedAt < (conf.dedupeSeconds or 30) then
-        return true
+        return
     end
     async.cancel(pasteTimer)
     pasteTimer = nil
     local ok, written = pcall(hs.pasteboard.setContents, code)
     if not ok or not written then
         log("复制验证码失败")
-        return true
+        return
     end
 
     lastCopiedCode, lastCopiedAt = code, now
     log("已复制验证码")
     pasteAndNotify(code, conf)
-    return true
 end
 
 -- ============================================
@@ -314,7 +349,12 @@ end
 -- ============================================
 
 local function saveState()
-    local saved, err = StateFile.write(STATE_FILE, { seen = seenOrder })
+    local order = seenOrder
+    if oldest ~= 1 then
+        order = table.move(seenOrder, oldest, MAX_PERSISTED, 1, {})
+        table.move(seenOrder, 1, oldest - 1, #order + 1, order)
+    end
+    local saved, err = StateFile.write(STATE_FILE, { seen = order })
     if saved then
         stateDirty = false
     else
@@ -334,15 +374,17 @@ local function scheduleSave()
     end)
 end
 
-local function markSeen(key)
-    if not key or seen[key] then return false end
+local function markSeen(key, alreadyChecked)
+    if not key or key == "" or (not alreadyChecked and known(key)) then return false end
     seen[key] = true
-    table.insert(seenOrder, key)
-    while #seenOrder > MAX_PERSISTED do
-        local oldest = table.remove(seenOrder, 1)
-        if oldest then seen[oldest] = nil end
+    if #seenOrder == MAX_PERSISTED then
+        local dropped = seenOrder[oldest]
+        seen[dropped] = nil
+        seenOrder[oldest] = key
+        oldest = oldest % MAX_PERSISTED + 1
+    else
+        seenOrder[#seenOrder + 1] = key
     end
-    scheduleSave()
     return true
 end
 
@@ -351,25 +393,14 @@ local function loadState()
     if not data or type(data.seen) ~= "table" then return end
 
     local restored = 0
-    for _, key in ipairs(data.seen) do
-        if type(key) == "string" and not seen[key] then
-            seen[key] = true
-            table.insert(seenOrder, key)
+    for i = math.max(1, #data.seen - MAX_PERSISTED + 1), #data.seen do
+        local key = data.seen[i]
+        if type(key) == "string" and markSeen(key) then
             restored = restored + 1
         end
     end
     if restored > 0 then
         log("已恢复 %d 条已处理通知记录", restored)
-    end
-end
-
--- 把当前通知中心里已有的通知标记为已处理（避免重载配置时补触发旧通知）
-local function seedSeen()
-    for _, el in ipairs(collectBanners()) do
-        markSeen(bannerKey(el))
-    end
-    if stateDirty then
-        pcall(saveState)
     end
 end
 
@@ -423,34 +454,140 @@ local function runCommand(reason)
     end)
 end
 
--- 处理一条通知（按标识去重）
-local function processBanner(el)
-    local key, desc, text = bannerKey(el)
-    if not key or not markSeen(key) then return end
+-- 同一 AX 元素可能由不同 Lua 对象包装，不能依赖表键的原始相等判断。
+local function previousKey(index, el, id)
+    -- 两个仅有来源名的横幅可以有同一哈希，因而要逐个保留匿名元素的身份。
+    local matched
+    for previous, marker in pairs(index.anonymous) do
+        if previous == el then
+            local key = index == recent and marker.key or marker
+            if not id then return key end
+            -- 同一元素可能出现在多个 AX 分支，迁移时要清掉所有等价包装。
+            index.anonymous[previous] = nil
+            if index.byKey[key] == previous then index.byKey[key] = nil end
+            if index == recent then
+                -- 直接事件就地更新原槽位，避免迁移时把其他仍在等待标识的横幅挤出队列。
+                marker.key, marker.el = id, el
+                index.byKey[id] = el
+            end
+            matched = key
+        end
+    end
+    if not id then
+        for key, previous in pairs(index.byKey) do
+            if previous == el then return key, true end
+        end
+    end
+    return matched
+end
 
-    -- 先按来源筛选，再跨进程读取标题和正文。无标识时复用计算哈希所读的文本。
-    if not text then desc = attr(el, "AXDescription") end
-    local conf = VerificationCodeConfig or {}
-    local checkCode = conf.enabled ~= false and isFromApp(desc, conf.appNames)
-    local checkKeyword = isFromApp(desc, cfg().appNames)
-    if not checkCode and not checkKeyword then return end
+-- 仅在缺少稳定标识的一端比较元素。两个不同的有效标识可复用同一横幅显示新消息。
+local function previousIdentity(el, id)
+    local visibleKey, identified = previousKey(visible, el, id)
+    if visibleKey and not id then return visibleKey, identified end
+    local olderKey, olderID = previousKey(previousScan, el, id)
+    if olderKey and not id then return olderKey, olderID end
+    local recentKey, recentID = previousKey(recent, el, id)
+    if visibleKey or olderKey then return id, true, true end
+    if recentKey then return id or recentKey, id ~= nil or recentID end
+end
 
-    text = text or bannerText(el, desc)
-    if checkCode and handleVerificationCode(conf, text) then return end
-    if not checkKeyword then return end
-    local kw = hitKeyword(text)
-    if kw then
-        runCommand("命中「" .. kw .. "」")
+-- 直达事件到第一次补扫之间也要去重。使用单独的定长队列，避免无关通知挤掉已执行的动作。
+local function rememberRecent(key, el, id)
+    if recent.byKey[key] == el or (not id and recent.anonymous[el]) then return end
+    -- 多个独立横幅可能共用一个文本哈希。淘汰时只移除本槽位对应的引用。
+    local slot = recentOrder[nextRecent]
+    if slot then
+        if rawequal(recent.byKey[slot.key], slot.el) then recent.byKey[slot.key] = nil end
+        if recent.anonymous[slot.el] == slot then recent.anonymous[slot.el] = nil end
+    else
+        slot = {}
+        recentOrder[nextRecent] = slot
+    end
+    slot.key, slot.el = key, el
+    nextRecent = nextRecent % MAX_PERSISTED + 1
+    recent.byKey[key] = el
+    if not id then recent.anonymous[el] = slot end
+end
+
+local function processBanner(el, current, seeding)
+    local id, failed = attr(el, "AXIdentifier")
+    if id ~= nil and type(id) ~= "string" then id, failed = nil, true end
+    if id == "" then id = nil end
+    if id and not current and (seen[id] == "unrelated" or recent.byKey[id] == el
+            or visible.byKey[id] == el) then return end
+
+    local stableID = id ~= nil
+    local knownID = id and known(id)  -- 元素迁移前检查，迁移会同步更新 recent
+    local key, codeConfig, code, keyword
+    if (knownID and current) or (seeding and id) then
+        key = id
+    elseif not failed then
+        key, codeConfig, code, keyword = readBanner(el, id, seeding, knownID)
+    end
+
+    -- 新的无关通知只记标识，不逐一比较 AX 对象。
+    local prior, identified, promoted
+    local checkIdentity = id and (knownID or codeConfig or not key) or (not id and (current or key))
+    if not seeding and checkIdentity then
+        prior, identified, promoted = previousIdentity(el, id)
+        if prior then
+            key = type(prior) == "string" and prior or nil
+            if identified then id = key end
+        end
+    end
+    local added = not knownID and markSeen(key, stableID)
+    if codeConfig == false and seen[key] then seen[key] = "unrelated" end
+    if current then
+        if key then current.byKey[key] = el end
+        if not id and (key or seeding or prior) then current.anonymous[el] = key or true end
+    elseif promoted then
+        visible.byKey[key] = el
+    elseif key and (codeConfig or prior or (not id and not added)) then
+        rememberRecent(key, el, id)
+    end
+    if not added then return end
+    if seeding then
+        stateDirty = true
+        return
+    end
+    scheduleSave()
+    if prior then return end
+    -- 已可见的元素被新消息复用时，下一次补扫前也要记住它的新标识。
+    if not current and id and (code or keyword) then
+        for oldKey, previous in pairs(visible.byKey) do
+            if previous == el then
+                visible.byKey[oldKey], visible.byKey[id] = nil, el
+                break
+            end
+        end
+    end
+    if code then
+        handleVerificationCode(codeConfig, code)
+    elseif keyword then
+        runCommand("命中「" .. keyword .. "」")
     end
 end
 
-local function scan()
-    for _, el in ipairs(collectBanners()) do
-        processBanner(el)
+-- 启动时只预存已有横幅。最近两轮扫描按整批替换，容忍 AX 树刷新时暂缺一项。
+-- 不按位置截断，避免新横幅插到队首、旧横幅被挤出历史队列后重放。
+local function scan(appEl, seeding)
+    local banners = collectBanners(appEl)
+    if not banners then return false end  -- AX 树读取不完整时保留上轮可见集合
+    local current = elementIndex()
+    for _, el in ipairs(banners) do
+        processBanner(el, current, seeding)
     end
+    previousScan, visible = visible, current
+    if seeding and stateDirty then
+        pcall(saveState)
+        if stateDirty then scheduleSave() end
+    end
+    return true
 end
 
 local function stopObserver()
+    observerGeneration = observerGeneration + 1
     async.cancel(scanTimer)
     scanTimer = nil
     if observer then
@@ -474,12 +611,26 @@ startObserver = function()
     if observer then return end
 
     local apps = hs.application.applicationsForBundleID(NC_BUNDLE_ID)
-    ncApp = apps and apps[1] or nil
+    local ncApp = apps and apps[1]
     if not ncApp or not ncApp:isRunning() then
-        ncApp = nil
         log("未找到通知中心进程，5 秒后重试")
         scheduleRestart(5)
         return
+    end
+
+    local okApp, appEl = pcall(hs.axuielement.applicationElement, ncApp)
+    if not okApp or not appEl then
+        log("获取通知中心 AX 元素失败，5 秒后重试")
+        scheduleRestart(5)
+        return
+    end
+    if needsSeed then
+        if not scan(appEl, true) then
+            log("读取已有通知失败，5 秒后重试")
+            scheduleRestart(5)
+            return
+        end
+        needsSeed = false
     end
 
     local okNew, obs = pcall(hs.axuielement.observer.new, ncApp:pid())
@@ -490,40 +641,47 @@ startObserver = function()
     end
     observer = obs
 
+    local generation = observerGeneration
     observer:callback(function(_, element, notification)
-        if isBanner(element) then
+        if generation ~= observerGeneration then return end
+        local banner = isBanner(element)
+        if banner == nil then return end
+        if banner then
             processBanner(element)
         elseif not scanTimer and (notification == "AXCreated" or notification == "AXWindowCreated") then
             -- 同一窗口会连续创建多个子元素。仅合并兜底扫描，横幅事件仍立即处理。
             scanTimer = async.after(0, function()
                 scanTimer = nil
-                scan()
+                scan(appEl)
             end)
         end
     end)
 
-    local okApp, appEl = pcall(hs.axuielement.applicationElement, ncApp)
-    if not okApp or not appEl then
-        log("获取通知中心 AX 元素失败，5 秒后重试")
-        stopObserver()
-        scheduleRestart(5)
-        return
-    end
-
+    local registered = false
     for _, name in ipairs(WATCH_NOTIFICATIONS) do
-        local okAdd, err = pcall(function() return observer:addWatcher(appEl, name) end)
-        if not okAdd then
+        local okAdd, err = pcall(observer.addWatcher, observer, appEl, name)
+        if okAdd then
+            registered = true
+        else
             log("注册 %s 失败 %s", name, tostring(err))
         end
     end
 
-    observer:start()
+    if not registered or not pcall(observer.start, observer) then
+        log("无法启动通知监听，5 秒后重试")
+        stopObserver()
+        scheduleRestart(5)
+        return
+    end
     log("已开始监听通知，关键词 %s", table.concat(cfg().keywords or {}, "、"))
+    return appEl
 end
 
 -- 通知中心进程退出时观察者会失效，重新启动时重建
 local function startAppWatcher()
+    local generation = appGeneration
     appWatcher = hs.application.watcher.new(function(appName, event, app)
+        if generation ~= appGeneration then return end
         if event ~= hs.application.watcher.terminated and event ~= hs.application.watcher.launched then return end
         local bid = app and app:bundleID()
         local isNC = bid == NC_BUNDLE_ID or (bid == nil and appName == NC_APP_NAME)
@@ -532,7 +690,6 @@ local function startAppWatcher()
         if event == hs.application.watcher.terminated then
             log("通知中心进程已退出，等待其重启")
             stopObserver()
-            ncApp = nil
         elseif event == hs.application.watcher.launched then
             log("通知中心进程已启动，重建监听")
             scheduleRestart(2)
@@ -549,17 +706,24 @@ local function startHealthCheck()
     if interval <= 0 then return end
 
     healthTimer = async.every(interval, function()
-        if observer and observer:isRunning() then return end
+        if observer then
+            local ok, running = pcall(observer.isRunning, observer)
+            if ok and running then return end
+        end
         log("观察者未在运行，重建监听")
         stopObserver()
-        startObserver()
-        scan()  -- 把期间漏掉的通知补上
+        local appEl = startObserver()
+        if appEl then scan(appEl) end  -- 把期间漏掉的通知补上
     end)
 end
 
 -- 停止监听（供重载或手动关闭使用）
 function M.stop()
+    appGeneration = appGeneration + 1
     stopObserver()
+    visible, previousScan, recent = elementIndex(), elementIndex(), elementIndex()
+    recentOrder, nextRecent = {}, 1
+    lastCopiedCode, lastCopiedAt = nil, 0
     async.cancel(pasteTimer)
     async.cancel(healthTimer)
     async.cancel(saveTimer)
@@ -581,7 +745,7 @@ function M.start()
         return
     end
     loadState()
-    seedSeen()
+    needsSeed = true
     startObserver()
     startAppWatcher()
     startHealthCheck()

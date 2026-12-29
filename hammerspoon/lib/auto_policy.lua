@@ -31,15 +31,18 @@ function async.run(path, args, cb, timeout)
         local module = source and source.source:match("/lib/([%w_]+)%.lua$") or "async"
         token = Performance.taskStarted(module .. " · " .. (path:match("([^/]+)$") or "task"))
     end
-    local function finish(code, out, err)
+    local function finish(code, out, err, timedOut)
         if finished then return end
         finished = true
+        -- terminate 可能立即触发退出回调。先固定超时结果，避免把它记成正常退出。
+        if timedOut then pcall(task.terminate, task) end
         if token then Performance.taskFinished(token, code == 0) end
         if task then tasks[task] = nil end
         async.cancel(watchdog)
         -- 主动释放回调闭包中的原生对象，避免积压到下次重载。
-        task, watchdog = nil, nil
-        cb(code or -1, out or "", err or "")
+        local done = cb
+        task, watchdog, cb, token = nil, nil, nil, nil
+        done(code or -1, out or "", err or "")
     end
 
     local created, result = pcall(hs.task.new, path, finish, args)
@@ -57,33 +60,42 @@ function async.run(path, args, cb, timeout)
     if timeout and timeout > 0 and not finished then
         watchdog = async.after(timeout, function()
             watchdog = nil
-            pcall(task.terminate, task)
-            finish(-1, "", "任务超时 " .. path)
+            finish(-1, "", "任务超时 " .. path, true)
         end)
     end
     return task
 end
 
-function async.after(seconds, fn)
+-- stop 时回调可能已经排入主队列。取消和单次执行都先释放引用，使迟到的回调无效。
+local function trackTimer(create, seconds, fn, repeating)
     local timer
-    timer = hs.timer.doAfter(seconds, function()
+    local function release()
         timers[timer] = nil
-        fn()
+        timer, fn = nil, nil
+    end
+    timer = create(seconds, function(...)
+        local callback = fn
+        if not callback then return end
+        if not repeating then release() end
+        return callback(...)
     end)
-    timers[timer] = true
+    timers[timer] = release
     return timer
 end
 
+function async.after(seconds, fn)
+    return trackTimer(hs.timer.doAfter, seconds, fn, false)
+end
+
 function async.every(seconds, fn)
-    local timer = hs.timer.doEvery(seconds, fn)
-    timers[timer] = true
-    return timer
+    return trackTimer(hs.timer.doEvery, seconds, fn, true)
 end
 
 function async.cancel(timer)
     if not timer then return end
+    local release = timers[timer]
+    if release then release() end
     timer:stop()
-    timers[timer] = nil
 end
 
 -- ============================================
@@ -95,22 +107,44 @@ local builtinPatterns = { "built%-in", "color lcd", "retina display", "内建", 
 
 function M.isBuiltinScreen(screen)
     if not screen then return false end
-    local name = string.lower(screen:name() or "")
+    local ok, name = pcall(screen.name, screen)
+    if not ok or type(name) ~= "string" or not name:find("%S") then return nil end
+    name = string.lower(name)
     for _, pattern in ipairs(builtinPatterns) do
         if name:find(pattern) then return true end
     end
     return false
 end
 
--- 有外接屏即视为外接模式；合盖时内置屏不在列表里，只剩外接屏
-function M.hasExternalScreen()
-    local screens = hs.screen.allScreens()
+-- 热插拔时原生接口也可能抛错，合盖查询结束时仍需通知本批所有等待者。
+local function readScreens()
+    local ok, screens = pcall(hs.screen.allScreens)
+    if ok and type(screens) == "table" and #screens > 0 then return screens end
+end
+
+-- 唤醒时屏幕列表可能暂时为空，不能当作仅有内屏来写入偏好。
+function M.screenMode()
+    local screens = readScreens()
+    if not screens then return nil end
     if #screens > 1 then return true end
-    return #screens == 1 and not M.isBuiltinScreen(screens[1])
+    local builtin = M.isBuiltinScreen(screens[1])
+    if builtin ~= nil then return not builtin end
+end
+
+function M.hasExternalScreen()
+    return M.screenMode() == true
 end
 
 local LID_CACHE_SECONDS = 1
-local lidClosedCache, lidCheckedAt
+local lidClosedCache, lidCheckedAt, waiting
+
+local function invalidateLid(sleeping)
+    lidCheckedAt = nil
+    if waiting then
+        waiting.stale = true
+        waiting.sleeping = sleeping
+    end
+end
 
 local function cachedLid()
     if lidCheckedAt then
@@ -120,7 +154,12 @@ local function cachedLid()
 end
 
 local function rememberLid(out)
-    lidClosedCache = out:match('"AppleClamshellState"%s*=%s*(%a+)') == "Yes"
+    -- ioreg 退出成功也可能缺少此项，不能把空读数、截断或非布尔值缓存为开盖。
+    if type(out) ~= "string" then return nil end
+    local value = out:match('"AppleClamshellState"[ \t]*=[ \t]*([^\r\n]*)')
+    value = value and value:match("^(%S+)%s*$")
+    if value ~= "Yes" and value ~= "No" then return nil end
+    lidClosedCache = value == "Yes"
     lidCheckedAt = hs.timer.secondsSinceEpoch()
     return lidClosedCache
 end
@@ -129,38 +168,55 @@ end
 function M.lidClosed()
     local cached = cachedLid()
     if cached ~= nil then return cached end
-    return rememberLid(hs.execute("/usr/sbin/ioreg -r -k AppleClamshellState -d 1 2>/dev/null") or "")
+    local out, ok, _, code = hs.execute("/usr/sbin/ioreg -r -k AppleClamshellState -d 1 2>/dev/null")
+    if ok == false or (code and code ~= 0) then return nil end
+    return rememberLid(out)
 end
 
 function M.snapshot()
     return {external = M.hasExternalScreen(), lidClosed = M.lidClosed()}
 end
 
+local function asyncSnapshot(external, closed)
+    local snapshot = {external = external == true, lidClosed = external and closed or false,
+        screensAvailable = external ~= nil}
+    if external then snapshot.lidKnown = closed ~= nil end
+    return snapshot
+end
+
+local function queryLid(retried)
+    waiting.stale = nil
+    async.run("/usr/sbin/ioreg", {"-r", "-k", "AppleClamshellState", "-d", "1"}, function(code, out)
+        local external
+        if not waiting.sleeping then external = M.screenMode() end
+        -- 切屏前发出的查询不写入缓存。至多补查一次，持续切屏时交给下一轮去抖刷新。
+        if waiting.stale and external and not retried then return queryLid(true) end
+        local callbacks = waiting
+        waiting = nil
+        local closed
+        if not callbacks.stale and code == 0 then closed = rememberLid(out) end
+        for _, fn in ipairs(callbacks) do
+            local ok, err = xpcall(fn, debug.traceback, asyncSnapshot(external, closed))
+            if not ok then print("[AutoPolicy] " .. tostring(err)) end
+        end
+    end, 5)
+end
+
 -- 电池和 Night Shift 经常由同一屏幕事件触发，共享正在进行的查询。
-local waiting
 function M.snapshotAsync(callback)
     if waiting then
         waiting[#waiting + 1] = callback
         return
     end
     -- 两项策略只关心合盖外接模式。无外接屏时不用查合盖，也不污染真实状态缓存。
-    local external = M.hasExternalScreen()
-    local cached = cachedLid()
+    local external = M.screenMode()
+    local cached = external and cachedLid()
     if not external or cached ~= nil then
-        callback({external = external, lidClosed = external and cached})
+        callback(asyncSnapshot(external, cached))
         return
     end
     waiting = {callback}
-    async.run("/usr/sbin/ioreg", {"-r", "-k", "AppleClamshellState", "-d", "1"}, function(code, out)
-        local callbacks = waiting
-        waiting = nil
-        local closed = rememberLid(code == 0 and out or "")
-        local external = M.hasExternalScreen()
-        for _, fn in ipairs(callbacks) do
-            local ok, err = xpcall(fn, debug.traceback, {external = external, lidClosed = closed})
-            if not ok then print("[AutoPolicy] " .. tostring(err)) end
-        end
-    end, 5)
+    queryLid()
 end
 
 -- ============================================
@@ -174,12 +230,14 @@ end
 --   watch       可选，function(policy)，注册其它事件源
 --   onStop      可选，释放 watch 注册的监听器和策略私有资源
 --   onManual    可选，进入手动模式时取消尚未完成的自动调整
+--   onSleep     可选，睡眠前取消尚未完成的自动调整
 --   watchScreens / watchWake  设为 false 可关闭对应事件源
 --   onLoad      设为 false 可跳过启动时执行
 -- ============================================
 
 local Policy = {}
 Policy.__index = Policy
+local SCREEN_CHANGE = "屏幕变化"
 
 function M.new(spec)
     local self = setmetatable({}, Policy)
@@ -195,20 +253,29 @@ end
 -- 菜单栏显隐、分辨率和屏幕排列均可能触发 screen.watcher。
 -- 手动模式只比较显示器集合。唤醒期间暂时读不到屏幕时保留原状态。
 local function displaySet()
+    local screens = readScreens()
+    if not screens then return end
     local ids = {}
-    for _, screen in ipairs(hs.screen.allScreens()) do
-        local id = screen.getUUID and screen:getUUID() or (screen.id and screen:id())
-        if not id and screen.name then id = screen:name() end
-        if not id then return nil end
+    for _, screen in ipairs(screens) do
+        -- 唤醒期间 UUID 可能短暂不可读。只有没有此接口的旧版本才使用数字 ID。
+        local ok, id = pcall(screen.getUUID or screen.id or screen.name, screen)
+        if not ok or not id or (type(id) == "string" and not id:find("%S")) then return nil end
         ids[#ids + 1] = tostring(id)
     end
-    if #ids == 0 then return nil end
     table.sort(ids)
     return table.concat(ids, ",")
 end
 
 function Policy:isManual()
     return self.manual == true
+end
+
+local function settled(self)
+    return self.started and not self.sleeping and not self.pendingReason and not self.wakeTimer
+end
+
+function Policy:isReady()
+    return settled(self) and not self:isManual()
 end
 
 function Policy:setManual(enabled)
@@ -218,16 +285,16 @@ function Policy:setManual(enabled)
     self.manualScreens = enabled and displaySet() or nil
     if enabled then
         if self.onManual then self:onManual() end
-    elseif not self.pendingReason and not self.wakeTimer then
+    else
         self:refresh("恢复自动")
     end
     return enabled
 end
 
 function Policy:refresh(reason)
-    if not self.started or not self.apply then return end
+    -- 唤醒等待与屏幕去抖可能重叠。由最后到期的计时器统一刷新，轮询也不抢跑。
+    if not settled(self) or not self.apply then return end
     if self.manual then
-        if self.pendingReason or self.wakeTimer then return end
         local screens = displaySet()
         if not screens then return end
         self.manualScreens = self.manualScreens or screens
@@ -238,33 +305,48 @@ function Policy:refresh(reason)
 end
 
 function Policy:debounced(reason)
-    if not self.started or not self.changeTimer then return end
-    self.pendingReason = reason
+    if not self.started or self.sleeping or not self.changeTimer then return end
+    -- 已安排的切屏检查会读取最新供电状态。保留切屏原因，避免轮询提前接管或不断延期。
+    if self.pendingReason == SCREEN_CHANGE and reason and reason ~= SCREEN_CHANGE then return end
+    self.pendingReason = reason or SCREEN_CHANGE
     self.changeTimer:start()
 end
 
 function Policy:start()
     if self.started then return self end
     self.started = true
+    local session = {}
+    self.session = session
 
     self.changeTimer = hs.timer.delayed.new(self.debounceSeconds, function()
-        if self.started then
-            local reason = self.pendingReason or "屏幕变化"
-            self.pendingReason = nil
-            self:refresh(reason)
-        end
+        if self.session ~= session or not self.pendingReason then return end
+        local reason = self.pendingReason
+        self.pendingReason = nil
+        self:refresh(reason)
     end)
 
     if self.watchScreens ~= false then
         self.screenWatcher = hs.screen.watcher.new(function()
-            self:debounced("屏幕变化")
+            if self.session ~= session or self.sleeping then return end
+            invalidateLid()
+            self:debounced()
         end)
         self.screenWatcher:start()
     end
 
     if self.watchWake ~= false then
         self.wakeWatcher = hs.caffeinate.watcher.new(function(eventType)
-            if eventType == hs.caffeinate.watcher.systemDidWake then
+            if self.session ~= session then return end
+            if eventType == hs.caffeinate.watcher.systemWillSleep then
+                self.sleeping = true
+                invalidateLid(true)
+                self.changeTimer:stop()
+                async.cancel(self.wakeTimer)
+                self.pendingReason, self.wakeTimer = nil, nil
+                if self.onSleep then self:onSleep() end
+            elseif eventType == hs.caffeinate.watcher.systemDidWake then
+                self.sleeping = false
+                invalidateLid()
                 async.cancel(self.wakeTimer)
                 self.wakeTimer = async.after(self.wakeSeconds, function()
                     self.wakeTimer = nil
@@ -277,6 +359,12 @@ function Policy:start()
 
     if self.poll then
         self.pollTimer = async.every(self.poll, function()
+            -- 供电等自定义事件可能不断重置去抖，轮询到期时接管这一次检查。
+            if self.pendingReason and self.pendingReason ~= SCREEN_CHANGE and not self.wakeTimer
+                and not self.manual then
+                self.changeTimer:stop()
+                self.pendingReason = nil
+            end
             self:refresh("轮询")
         end)
     end
@@ -293,7 +381,9 @@ function Policy:start()
 end
 
 function Policy:stop()
+    if self.started == false then return end
     self.started = false
+    self.session, self.sleeping, self.pendingReason = nil, nil, nil
     if self.onStop then self:onStop() end
     if self.changeTimer then self.changeTimer:stop() end
     if self.screenWatcher then self.screenWatcher:stop() end

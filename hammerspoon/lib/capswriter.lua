@@ -19,8 +19,10 @@ M.config.keyTrigger = dictate.key
 
 -- 内部状态
 local isRecording = false
+local gesture                    -- 键盘或手柄的短按/长按
+local recordingSource            -- 正在等待 START 或已经开始录音的来源
 local pressSeq = 0               -- 按键序号：松开时自增，用于丢弃"按下→检查完成"之间已松开的请求
-local udpClient = nil            -- 发送命令的 UDP socket
+local udpClient                  -- 发送命令的 UDP socket 及最后一包的发送状态
 local statusSocket = nil         -- 接收状态回传的 UDP socket
 local statusRetryTimer = nil     -- 状态端口绑定失败后的重试定时器
 local clientStarting             -- 当前启动请求，停止后令旧回调失效
@@ -42,6 +44,27 @@ local function showAlert(icon, message, timeout, detail)
     })
 end
 
+local function closeUDP(client)
+    local socket = client.socket
+    if not socket then return end
+    client.socket = nil
+    async.cancel(client.timeout)
+    client.timeout = nil
+    pcall(socket.close, socket)
+end
+
+-- :close() 会丢弃待发送的指令。刚松开就停用时，STOP 也可能还在发送队列中。
+local function stopUDP()
+    local client = udpClient
+    if not client then return end
+    udpClient = nil
+    if client.pending then
+        client.timeout = async.after(M.config.pingTimeout or 1.5, function() closeUDP(client) end)
+    else
+        closeUDP(client)
+    end
+end
+
 -- 发送 UDP 命令（使用原生 hs.socket.udp，无 shell fork）
 -- 坑：hs.socket.udp:send 必须显式给 host/port，只传消息会报
 -- "incorrect type 'no value' for argument 3 (expected string)"
@@ -49,7 +72,13 @@ local function sendUDP(cmd)
     if not udpClient then
         local ok, sock = pcall(hs.socket.udp.new)
         if ok and sock then
-            udpClient = sock
+            local client = {socket=sock, sequence=0}
+            client.sent = function(tag)
+                if tag ~= client.sequence then return end
+                client.pending = false
+                if client ~= udpClient then closeUDP(client) end
+            end
+            udpClient = client
             log("UDP 客户端就绪 %s:%d", M.config.host, M.config.port)
         else
             showAlert("❌", "录音控制不可用", 2)
@@ -58,14 +87,16 @@ local function sendUDP(cmd)
         end
     end
 
-    local ok, err = pcall(function()
-        udpClient:send(cmd, M.config.host, M.config.port)
-    end)
+    local client = udpClient
+    client.sequence = client.sequence + 1
+    client.pending = true
+    local ok, err = pcall(client.socket.send, client.socket, cmd, M.config.host, M.config.port,
+        client.sequence, client.sent)
     if not ok then
         showAlert("❌", "录音指令发送失败", 2, Feedback.preview(tostring(err), 80))
         log("UDP 发送失败 %s", tostring(err))
         -- 连接可能已失效，下次重建
-        pcall(function() udpClient:close() end)
+        closeUDP(client)
         udpClient = nil
         return false
     end
@@ -151,32 +182,26 @@ end
 -- hs.socket 绑定失败不会报错，只会返回一个未绑定（localPort = 0）的 socket，
 -- 所以必须自己检查，否则会误以为监听已启动，之后再也不重试
 local function bindStatusSocket()
-    local ok, sock = pcall(function()
-        return hs.socket.udp.server(M.config.statusPort, function(data, addr)
-            handleStatus(data)
-        end):receive()
-    end)
-
-    if not (ok and sock) then
-        return nil, tostring(sock)
-    end
-
-    local bound = false
-    pcall(function()
+    local current = generation
+    local sock
+    local ok, err = pcall(function()
+        sock = hs.socket.udp.server(M.config.statusPort, function(data)
+            if generation == current then handleStatus(data) end
+        end)
+        if not sock or not sock:receive() then return "无法接收状态消息" end
         local info = sock:info()
-        bound = info ~= nil and info.localPort == M.config.statusPort
+        if not info or info.localPort ~= M.config.statusPort then return "端口被占用或绑定失败" end
     end)
 
-    if not bound then
-        pcall(function() sock:close() end)
-        return nil, "端口被占用或绑定失败"
-    end
-
-    return sock
+    if ok and not err then return sock end
+    -- receive() 可能返回 nil 或抛错。失败后立即释放端口，以便下一轮重试。
+    if sock then pcall(sock.close, sock) end
+    return nil, tostring(err)
 end
 
 -- 启动 UDP 状态监听（接收 CapsWriter 处理状态）；端口被占时每 5 秒重试
 local function startStatusListener()
+    if statusRetryTimer then return end
     if statusSocket and not statusSocket:closed() then
         return
     end
@@ -191,8 +216,9 @@ local function startStatusListener()
     log("UDP 状态监听启动失败 %s port=%d 每 5 秒重试",
         tostring(err), M.config.statusPort)
 
-    if statusRetryTimer then return end
+    local current = generation
     statusRetryTimer = hs.timer.doEvery(5, function()
+        if generation ~= current or not statusRetryTimer then return end
         local retried = bindStatusSocket()
         if retried then
             statusSocket = retried
@@ -217,25 +243,43 @@ local function stopStatusListener()
 end
 
 -- ========== 客户端自动拉起 ==========
+local probing
+local function cancelProbe()
+    local request = probing
+    if not request then return end
+    probing = nil
+    async.cancel(request.timeout)
+    if request.socket then pcall(function() request.socket:close() end) end
+    request.socket, request.timeout, request.callbacks = nil, nil, nil
+end
+
 -- 判断客户端是否真的能用：发 PING 等 PONG
 -- 不能只看端口是否被占用——进程卡死时端口还在监听，但不会回包，那才是最常见的故障
-local function checkClientReady(callback)
-    local done = false
-    local probe, timeout
+local function checkClientReady(callback, userAction)
+    -- 同时触发时可共用 PING。新的按键不能等旧探测超时，客户端可能刚刚上线。
+    local now = hs.timer.absoluteTime()
+    local waiting = probing and probing.callbacks or {}
+    waiting[userAction and "input" or "startup"] = callback
+    if probing then
+        if not userAction or probing.started >= now then return end
+        cancelProbe()
+    end
+    local request = {callbacks=waiting, started=now}
+    probing = request
 
     local function finish(ready)
-        if done then return end
-        done = true
-        async.cancel(timeout)
-        if probe then
-            pcall(function() probe:close() end)
+        if probing ~= request then return end
+        local callbacks = request.callbacks
+        cancelProbe()
+        for _, fn in pairs(callbacks) do
+            local ok, err = pcall(fn, ready)
+            if not ok then log("处理探测结果失败 %s", tostring(err)) end
         end
-        callback(ready)
     end
 
-    local ok = pcall(function()
-        probe = hs.socket.udp.new(function(data)
-            if not data then return end
+    local ok, receiving = pcall(function()
+        request.socket = hs.socket.udp.new(function(data)
+            if probing ~= request or not data then return end
             local msg = tostring(data):gsub("%s+$", "")
             -- 新客户端会回 "PONG <addr> <port>"，顺手把服务端地址记下来，
             -- 后面用 nc 探测时就不能再用 ssh 别名了（nc 不读 ~/.ssh/config）
@@ -249,16 +293,16 @@ local function checkClientReady(callback)
             end
         end)
         -- 必须先 send 再 receive：先 receive 时 socket 还没绑上本地端口，收不到回包
-        probe:send("PING", M.config.host, M.config.port)
-        probe:receive()
+        if not request.socket:send("PING", M.config.host, M.config.port) then return end
+        request.timeout = async.after(M.config.pingTimeout, function() finish(false) end)
+        return request.socket:receive()
     end)
 
-    if not ok or not probe then
-        finish(false)
-        return
+    -- 本机创建、发送或接收失败不能证明客户端失联，只有有效探测超时才能清理旧客户端。
+    if probing == request and (not ok or not receiving) then
+        log("本机 UDP 探测失败")
+        finish(nil)
     end
-
-    if not done then timeout = async.after(M.config.pingTimeout, function() finish(false) end) end
 end
 
 -- 杀掉占着控制端口、但已经不再响应 PING 的旧客户端
@@ -338,13 +382,16 @@ local function wakeRemoteServer()
     end
 
     remoteStarting = true
+    local current = generation
     showAlert("⏳", "正在启动远程服务… 约 30 秒", 3)
 
     async.run("/usr/bin/ssh", {
         "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
         M.config.remoteHost, remoteStartCommand(),
     }, function(exitCode, stdout, stderr)
+        -- 停止监听不会中断已发出的远端启动。任务结束前重新启用也只允许一次 SSH。
         remoteStarting = false
+        if generation ~= current then return end
 
         local out = tostring(stdout or "")
         if exitCode == 0 and out:find("READY", 1, true) then
@@ -376,7 +423,6 @@ local function checkRemoteServer(callback)
     local port = clientServerPort or M.config.remotePort
 
     async.run("/usr/bin/nc", {"-z", "-G", "2", tostring(host), tostring(port)}, function(code)
-        if code ~= 0 then log("远程端口不可达") end
         callback(code == 0)
     end, 3)
 end
@@ -405,13 +451,16 @@ local function ensureRemoteServer(callback)
     end
 
     remoteChecking = true
+    local current = generation
     checkRemoteServer(function(reachable)
+        if generation ~= current then return end
         remoteChecking = false
         if reachable then
             remoteLastOk = os.time()
             report(true)
             return
         end
+        log("远程端口不可达")
         report(false)
         wakeRemoteServer()
     end)
@@ -432,6 +481,7 @@ local function startClient()
         spawnClient()
         local deadline = os.time() + M.config.startTimeout
         startPoller = hs.timer.doEvery(2, function()
+            if clientStarting ~= request or probing then return end
             checkClientReady(function(ok)
                 if clientStarting ~= request then return end
                 if ok then
@@ -455,8 +505,8 @@ local function startClient()
 end
 
 -- 确保客户端在运行；未运行时自动拉起并轮询等待就绪
--- onResult(ready, starting)：ready=现在就能收 START，starting=正在启动中
-local function ensureClientRunning(onResult)
+-- onResult(ready, starting)：ready 为 true 可接收 START，false 未就绪，nil 本机探测失败。
+local function ensureClientRunning(onResult, userAction)
     local function report(ready, starting)
         if onResult then onResult(ready, starting) end
     end
@@ -470,6 +520,10 @@ local function ensureClientRunning(onResult)
     local current = generation
     checkClientReady(function(ready)
         if generation ~= current then return end
+        if ready == nil then
+            report(nil, false)
+            return
+        end
         if ready then
             report(true, false)
             return
@@ -485,13 +539,14 @@ local function ensureClientRunning(onResult)
 
         startClient()
         report(false, true)
-    end)
+    end, userAction)
 end
 
 -- 开始录音（带来源标记防止重复触发）
 -- 先确认客户端在运行，未运行则自动拉起，本次按键不录音
 local function startRecording(source)
-    if isRecording then return end
+    if recordingSource or (gesture and gesture.source ~= source) then return end
+    recordingSource = source
 
     pressSeq = pressSeq + 1
     local mySeq = pressSeq
@@ -499,23 +554,28 @@ local function startRecording(source)
     ensureClientRunning(function(ready, starting)
         if mySeq ~= pressSeq then return end      -- 检查期间已松手，丢弃这次
         if not ready then
-            if not starting then
+            recordingSource = nil
+            if ready == nil then
+                showAlert("❌", "无法探测录音客户端", 2)
+            elseif not starting then
                 showAlert("❌", "录音客户端未运行", 2, "自动启动已关闭")
             end
             return
         end
         -- 先开始本地录音；网络探测或远端唤醒不能挡住本次采集。
-        if not sendUDP("START") then return end
+        if not sendUDP("START") then recordingSource = nil return end
         isRecording = true
         if source == "mouse" then showAlert("🎙️", "录音开始") end
         log("录音开始 source=%s", source)
         captureFocusedWindow()
         ensureRemoteServer()
-    end)
+    end, true)
 end
 
 -- 停止录音（带来源标记）
 local function stopRecording(source)
+    if recordingSource ~= source then return end
+    recordingSource = nil
     pressSeq = pressSeq + 1                       -- 作废尚未完成的 START
     if isRecording then
         local sent = sendUDP("STOP")
@@ -552,7 +612,6 @@ end)
 
 -- ========== 键盘和手柄共用同一套短按、长按判断 ==========
 
-local gesture
 local tapSeconds = M.config.tapSeconds or 1.0
 
 function M.isCapturing()
@@ -578,7 +637,7 @@ if interrupted == "STOP" or interrupted == "UNPRIME" then
 end
 
 local function pressDictate(source)
-    if gesture or isRecording then return end
+    if gesture or recordingSource then return end
     local key = {source=source, at=hs.timer.absoluteTime()}
     gesture = key
     -- 按下立即采集。短按撤销本次缓冲，长按才写盘、截图和上传。
@@ -620,10 +679,12 @@ local function releaseDictate(source, cancelled)
         if seq ~= pressSeq or isRecording or gesture then return end
         if ready then
             sendUDP("ORGANIZE")
+        elseif ready == nil then
+            showAlert("❌", "无法探测录音客户端", 2)
         elseif not starting then
             showAlert("❌", "录音客户端未运行", 2)
         end
-    end)
+    end, true)
 end
 
 M.keyBinding = M.config.keyEnabled and Shortcuts.bind("dictate", function()
@@ -675,7 +736,10 @@ end
 function M.stop()
     generation = generation + 1
     clientStarting = nil
+    remoteChecking = false
+    cancelProbe()
     if gesture then releaseDictate(gesture.source, true) end
+    if recordingSource then stopRecording(recordingSource) end
     if M.mouseTap and M.mouseTap:isEnabled() then
         M.mouseTap:stop()
     end
@@ -687,10 +751,7 @@ function M.stop()
         startPoller = nil
     end
     stopStatusListener()
-    if udpClient then
-        pcall(function() udpClient:close() end)
-        udpClient = nil
-    end
+    stopUDP()
     showAlert("🛑", "录音监听已停止", 2)
 end
 

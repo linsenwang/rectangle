@@ -30,6 +30,9 @@ local function ssidMatches(ssid)
 end
 
 local async = AutoPolicy.async
+local M = BluetoothAutoOn
+if M.stopWatching then M.stopWatching() end
+local stopped, pending, paused
 local settingsOpened = false
 
 local function openBluetoothSettings()
@@ -53,32 +56,18 @@ local function reportError(action, detail)
     end
 end
 
-local function enableBluetooth(label, stillConnected)
-    async.run(config.blueutil, {"--power"}, function(code, out, err)
-        if not stillConnected() then return end
-        local power = out:match("^%s*([01])%s*$")
-        if code ~= 0 or not power then
-            reportError("读取", out .. err)
-            return
-        end
-        if power == "1" then return end
-        async.run(config.blueutil, {"-p", "1"}, function(status, result, errorText)
-            if status == 0 then
-                notify("已连接 " .. label, "蓝牙已自动打开")
-            else
-                reportError("打开", result .. errorText)
-            end
-        end, 8)
-    end, 5)
-end
-
 local function currentSSID()
     return hs.wifi.currentNetwork()
 end
 
-local function ipMatches(ip)
-    for _, pattern in ipairs(config.wiredPatterns) do
-        if ip:find(pattern) then return true end
+-- 后续确认已知接口时只查这块网卡，无需再次枚举 Wi-Fi 和其它网络接口。
+local function wiredMatches(ifName)
+    local ok, details = pcall(hs.network.interfaceDetails, ifName)
+    if not ok or not (details and details.Link and details.Link.Active and details.IPv4) then return false end
+    for _, ip in ipairs(details.IPv4.Addresses or {}) do
+        for _, pattern in ipairs(config.wiredPatterns) do
+            if ip:find(pattern) then return true end
+        end
     end
     return false
 end
@@ -89,32 +78,8 @@ local function currentWired(wifi)
     local wifiDevice = wifi and wifi.interface or "en0"
 
     for _, ifName in ipairs(hs.network.interfaces() or {}) do
-        if ifName ~= wifiDevice then
-            local details = hs.network.interfaceDetails(ifName)
-            local addresses = details and details.IPv4 and details.IPv4.Addresses
-            if details and details.Link and details.Link.Active and addresses then
-                for _, ip in ipairs(addresses) do
-                    if ipMatches(ip) then return ifName end
-                end
-            end
-        end
+        if ifName ~= wifiDevice and wiredMatches(ifName) then return ifName end
     end
-end
-
--- 延迟执行前再次确认仍连着目标网络，避免刚连上又切走时误开
--- 必须保留 timer 引用，否则配置重载时的 GC 会把它回收，回调不会执行
-local pendingTimer
-
-local function checkAndEnable(label, stillConnected)
-    AutoPolicy.async.cancel(pendingTimer)
-    pendingTimer = AutoPolicy.async.after(config.delay, function()
-        pendingTimer = nil
-        if stillConnected() then
-            enableBluetooth(label, stillConnected)
-        else
-            log("等待期间已离开 " .. label .. "，跳过")
-        end
-    end)
 end
 
 local lastSSID = currentSSID()
@@ -128,7 +93,64 @@ end
 local lastWired = currentWired(startupWifi)
 log("启动时读取到有线网络 " .. tostring(lastWired))
 
+-- 每轮只确认触发它的网络。断线后，不能把两个 nil 当成仍连着原接口。
+local function connected(request)
+    if pending ~= request then return end
+    if request.wired and wiredMatches(request.wired) then return "有线网络 (" .. request.wired .. ")" end
+    if request.ssid and currentSSID() == request.ssid then return request.ssid end
+    pending = nil
+end
+
+local function enableBluetooth(request)
+    if not connected(request) then return end
+    async.run(config.blueutil, {"--power"}, function(code, out, err)
+        if not connected(request) then return end
+        local power = out:match("^%s*([01])%s*$")
+        if code ~= 0 or not power then
+            pending = nil
+            return reportError("读取", out .. err)
+        end
+        if power == "1" then pending = nil return end
+        async.run(config.blueutil, {"-p", "1"}, function(status, result, errorText)
+            local label = connected(request)
+            if not label then return end
+            pending = nil
+            if status == 0 then
+                notify("已连接 " .. label, "蓝牙已自动打开")
+            else
+                reportError("打开", result .. errorText)
+            end
+        end, 8)
+    end, 5)
+end
+
+-- 两个接口同时接入只查一次。新连接替换进行中的请求，旧回调不能再打开蓝牙。
+local function checkAndEnable(ssid, wired)
+    if pending then
+        async.cancel(pending.timer)
+        ssid = ssid or pending.ssid
+        wired = wired or pending.wired
+    end
+    local request = {ssid = ssid, wired = wired}
+    pending = request
+    request.timer = async.after(config.delay, function()
+        request.timer = nil
+        enableBluetooth(request)
+    end)
+end
+
+-- 同名网络可能已重新连上，但新事件尚在去抖。断开的那一轮不能沿用新连接。
+local function disconnected(source)
+    if not pending then return end
+    pending[source] = nil
+    if not pending.ssid and not pending.wired then
+        async.cancel(pending.timer)
+        pending = nil
+    end
+end
+
 local function handleWifiChange()
+    if stopped or paused then return end
     local ssid = currentSSID()
     if ssid == lastSSID then return end
 
@@ -136,17 +158,17 @@ local function handleWifiChange()
     lastSSID = ssid
 
     if not ssidMatches(ssid) then
+        disconnected("ssid")
         log("Wi-Fi 切换 " .. tostring(previous) .. " → " .. tostring(ssid))
         return
     end
 
     log("Wi-Fi 切换 " .. tostring(previous) .. " → " .. ssid)
-    checkAndEnable(ssid, function()
-        return ssidMatches(currentSSID())
-    end)
+    checkAndEnable(ssid)
 end
 
 local function handleWiredChange()
+    if stopped or paused then return end
     local ifName = currentWired()
     if ifName == lastWired then return end
 
@@ -154,54 +176,64 @@ local function handleWiredChange()
     lastWired = ifName
 
     if not ifName then
+        disconnected("wired")
         log("有线网络断开 " .. tostring(previous) .. " → nil")
         return
     end
 
     log("有线网络接入 " .. tostring(previous) .. " → " .. ifName)
-    local label = "有线网络 (" .. ifName .. ")"
-    checkAndEnable(label, function()
-        return currentWired() == ifName
-    end)
+    checkAndEnable(nil, ifName)
 end
 
-if BluetoothAutoOn.watcher then
-    BluetoothAutoOn.watcher:stop()
+function M.stopWatching()
+    if stopped then return end
+    stopped = true
+    if pending then async.cancel(pending.timer) end
+    pending, paused = nil, nil
+    for _, key in ipairs({"watcher", "wiredTimer", "wiredStore", "wiredDebounce", "powerWatcher"}) do
+        if M[key] then M[key]:stop() M[key] = nil end
+    end
 end
 
-BluetoothAutoOn.watcher = hs.wifi.watcher.new(handleWifiChange)
-BluetoothAutoOn.watcher:start()
-
-if BluetoothAutoOn.wiredTimer then
-    BluetoothAutoOn.wiredTimer:stop()
-end
+M.watcher = hs.wifi.watcher.new(handleWifiChange)
+M.watcher:start()
 
 -- 一次插拔通常同时改变 Link 和 IPv4，合并连续通知。
-if BluetoothAutoOn.wiredStore then BluetoothAutoOn.wiredStore:stop() end
-if BluetoothAutoOn.wiredDebounce then BluetoothAutoOn.wiredDebounce:stop() end
-BluetoothAutoOn.wiredDebounce = hs.timer.delayed.new(0.5, handleWiredChange)
+M.wiredDebounce = hs.timer.delayed.new(0.5, handleWiredChange)
 local watching, store = pcall(function()
     return hs.network.configuration.open()
         :monitorKeys({"State:/Network/Interface/[^/]+/Link", "State:/Network/Interface/[^/]+/IPv4"}, true)
-        :setCallback(function() BluetoothAutoOn.wiredDebounce:start() end)
+        :setCallback(function() if not stopped and not paused then M.wiredDebounce:start() end end)
         :start()
 end)
-BluetoothAutoOn.wiredStore = watching and store or nil
-if not BluetoothAutoOn.wiredStore then log("网络事件监听不可用，切换到轮询") end
-BluetoothAutoOn.wiredTimer = hs.timer.doEvery(BluetoothAutoOn.wiredStore and config.wiredPollInterval or 5,
+M.wiredStore = watching and store or nil
+if not M.wiredStore then log("网络事件监听不可用，切换到轮询") end
+M.wiredTimer = hs.timer.doEvery(M.wiredStore and config.wiredPollInterval or 5,
     handleWiredChange)
 
+-- 睡眠使进行中的查询失效。唤醒时仅重试被打断的操作及新增连接。
+local power = hs.caffeinate and hs.caffeinate.watcher
+if power then
+    M.powerWatcher = power.new(function(event)
+        if stopped then return end
+        if event == power.systemWillSleep and not paused then
+            paused = pending or {}
+            pending = nil
+            async.cancel(paused.timer)
+            M.wiredDebounce:stop()
+        elseif event == power.systemDidWake then
+            local previous = paused
+            paused = nil
+            if previous and (previous.ssid or previous.wired) then checkAndEnable(previous.ssid, previous.wired) end
+            handleWifiChange()
+            handleWiredChange()
+        end
+    end):start()
+end
+
 if config.checkOnLoad then
-    if ssidMatches(lastSSID) then
-        checkAndEnable(lastSSID, function()
-            return ssidMatches(currentSSID())
-        end)
-    end
-    if lastWired then
-        checkAndEnable("有线网络 (" .. lastWired .. ")", function()
-            return currentWired() == lastWired
-        end)
-    end
+    local ssid = ssidMatches(lastSSID) and lastSSID
+    if ssid or lastWired then checkAndEnable(ssid, lastWired) end
 end
 
 log("已启动 连接 " .. table.concat(config.ssidPatterns, " / ") ..

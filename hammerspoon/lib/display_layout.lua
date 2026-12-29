@@ -6,13 +6,18 @@ local StateFile = require("state_file")
 local path = CONFIG_PATH .. DisplayLayoutConfig.stateFile
 local ENOENT = 2  -- macOS 文件不存在的错误码
 
-local function screenKey(screens)
+local function currentDisplay()
+    local screens = Snapshot.currentScreens()
+    if not screens then return end
     local ids = {}
     for _, screen in ipairs(screens) do
-        ids[#ids + 1] = tostring(screen:id())
+        -- 插拔时对象可能已经失效。不能按缺少某块屏幕的组合覆盖旧布局。
+        local ok, id = pcall(screen.id, screen)
+        if not ok or not id then return end
+        ids[#ids + 1] = tostring(id)
     end
     table.sort(ids)
-    return table.concat(ids, "_")
+    return table.concat(ids, "_"), screens
 end
 
 local function report(icon, action, detail)
@@ -21,15 +26,16 @@ local function report(icon, action, detail)
 end
 
 Shortcuts.bind("saveDisplay", function()
-    local key = screenKey(hs.screen.allScreens())
-    if key == "" then return report("❌", "布局保存失败", "未找到显示器") end
+    local key, screens = currentDisplay()
+    if not key then return report("❌", "布局保存失败", "未找到显示器") end
 
     -- 只有文件不存在时才新建，读取失败时保留其它屏幕组合的数据。
     local layouts, err, code = StateFile.read(path)
     if code == ENOENT then layouts = {} end
     if not layouts then return report("❌", "布局保存失败", err) end
 
-    local layout = Snapshot.capture()
+    local layout, captureError = Snapshot.capture(screens)
+    if not layout then return report("❌", "布局保存失败", captureError) end
     layouts[key] = layout
     local saved, problem = StateFile.write(path, layouts)
     if not saved then return report("❌", "布局保存失败", problem) end
@@ -37,10 +43,11 @@ Shortcuts.bind("saveDisplay", function()
 end)
 
 Shortcuts.bind("restoreDisplay", function()
-    local screens = hs.screen.allScreens()
+    local key, screens = currentDisplay()
+    if not key then return report("❌", "布局恢复失败", "未找到显示器") end
     local layouts, err, code = StateFile.read(path)
     if not layouts and code ~= ENOENT then return report("❌", "布局恢复失败", err) end
-    local layout = layouts and layouts[screenKey(screens)]
+    local layout = layouts and layouts[key]
     if type(layout) ~= "table" then
         return report("❌", "布局恢复失败", "当前显示器组合没有保存的布局")
     end

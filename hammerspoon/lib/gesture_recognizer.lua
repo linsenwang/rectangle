@@ -1,13 +1,16 @@
 -- 鼠标轨迹按弧长采样。坐标原点在左上，保留朝向，允许反向描画。
 local M = {}
 local samples = 32
+local featureLimit = 0.26
+local sqrt = math.sqrt
 M.samples = samples
 
 local function distance(a, b)
-    return math.sqrt((a.x - b.x)^2 + (a.y - b.y)^2)
+    local dx,dy = a.x-b.x, a.y-b.y
+    return sqrt(dx*dx + dy*dy)
 end
 
-local function normalize(points, count)
+local function normalize(points, count, minSize)
     count = count or samples
     local p = points[1]
     if not p then return end
@@ -15,26 +18,28 @@ local function normalize(points, count)
     local lengths = {0}
     for i = 2, #points do
         p = points[i]
-        left, right = math.min(p.x, left), math.max(p.x, right)
-        top, bottom = math.min(p.y, top), math.max(p.y, bottom)
+        if p.x < left then left = p.x elseif p.x > right then right = p.x end
+        if p.y < top then top = p.y elseif p.y > bottom then bottom = p.y end
         lengths[i] = lengths[i-1] + distance(p, points[i-1])
     end
     local w, h = right-left, bottom-top
     local size, length = math.max(w,h), lengths[#points]
-    if size == 0 then return end
+    -- 太短或过度折返的输入无需分配采样坐标。模板和分段特征不受此限制。
+    if size == 0 or (minSize and (size < minSize or length/size > 5)) then return end
 
     local result, j = {}, 2
+    local cx, cy = (left+right)/2, (top+bottom)/2
     for i = 1, count do
         local d = (i-1)/(count-1)*length
         while j < #points and lengths[j] <= d do j = j+1 end
         local a, b = points[j-1], points[j]
         local f = (d-lengths[j-1]) / math.max(1e-9, lengths[j]-lengths[j-1])
         result[i] = {
-            x = (a.x + (b.x-a.x)*f - (left+right)/2) / size,
-            y = (a.y + (b.y-a.y)*f - (top+bottom)/2) / size,
+            x = (a.x + (b.x-a.x)*f - cx) / size,
+            y = (a.y + (b.y-a.y)*f - cy) / size,
         }
     end
-    return result, size, length/size, h/size, w/size
+    return result, length/size, h/size, w/size
 end
 
 -- 在原始轨迹上找转折点。整条线等距采样时，短回程可能落在两个采样点之间。
@@ -64,11 +69,17 @@ local function turn(points, axis, sign)
     return {path=path, balance=b/(a+b)}, math.min(a,b) >= math.min(12, 8+0.02*math.max(a,b))
 end
 
-local function errorBetween(path, ref, reversible)
+local function errorBetween(path, ref, reversible, ceiling)
     local forward, backward = 0, 0
-    for i, pt in ipairs(path) do
+    local limit = ceiling and ceiling*samples or math.huge
+    for i = 1, samples do
+        local pt = path[i]
         forward = forward + distance(pt, ref[i])
-        if reversible then backward = backward + distance(pt, ref[samples+1-i]) end
+        if reversible then
+            backward = backward + distance(pt, ref[samples+1-i])
+            -- 两个方向的累积误差都已不可能改善当前模板得分。
+            if forward >= limit and backward >= limit then return ceiling end
+        end
     end
     return (reversible and math.min(forward,backward) or forward)/samples
 end
@@ -100,8 +111,8 @@ template("z", {0,0, 100,0, 0,100, 100,100})
 
 -- 先独立判定原始规则和可供学习的候选。个人样本不能绕过方向和折返检查。
 function M.analyze(points, minSize)
-    local path, size, ratio, height, width = normalize(points)
-    if not path or size < minSize or ratio > 5 then return end
+    local path, ratio, height, width = normalize(points,samples,minSize)
+    if not path then return end
     local f,clear = {},{}
     if ratio < 2.55 then
         if height <= 0.50 then f.close,clear.close = turn(points,"x",-1) end
@@ -114,12 +125,12 @@ function M.analyze(points, minSize)
     for _,t in ipairs(templates) do
         -- 折返方向不符的 V 不会进入候选；字母仍需计算，供后续学习使用。
         if t.action=="d" or t.action=="z" or (f[t.action] and clear[t.action]) then
-            local err = errorBetween(path,t.points,true)
-            errors[t.action] = math.min(errors[t.action] or math.huge, err)
+            local ceiling = errors[t.action] or featureLimit
+            errors[t.action] = errorBetween(path,t.points,true,ceiling)
         end
     end
     for _,key in ipairs({"d","z"}) do
-        if errors[key] < 0.26 then f[key] = {path=path} end
+        if errors[key] < featureLimit then f[key] = {path=path} end
     end
     local action, confident
     if clear.close and height <= 0.36 then

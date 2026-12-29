@@ -184,6 +184,14 @@ local paired=contacts.update(mixed,0.06)
 assert(paired.valid and paired.points[1]==mixed[1].normalizedPosition
     and paired.points[2]==mixed[2].normalizedPosition)
 
+-- 同一帧重复报告一个 ID，不能把它当成换号的另一根手指来补齐三指。
+for _,base in ipairs({0,20}) do
+    contacts.update(frame("began",3),0.07)
+    local duplicate=renumber("moved",3,base)
+    duplicate[2].identity=duplicate[1].identity
+    assert(not contacts.update(duplicate,0.08).valid)
+end
+
 s.reset()
 s.touches(frame("began",2),0)
 s.touches(renumber("moved",2,20),0.01)
@@ -210,3 +218,68 @@ expectNone(s.mouse("up",0,firstUp+0.691978292,p))
 s.touches(frame("stationary",3),0.93)
 s.mouse("down",0,0.94,p)
 assert(action(s.mouse("up",0,1.05,p))=="close")
+
+-- Option 绕过绘图，或在拖动中途按下 Option 把事件交还系统。
+-- 同一次按键中途松开 Option，后续拖动不能当成漏掉按下的全新绘图。
+for _,when in ipairs({"down", "drag", "missing"}) do
+    local test=Sessions.new(cfg)
+    if when~="missing" then
+        assert(test.mouse("down",1,1,p,when=="down") == (when=="drag"))
+    end
+    local consumed,name=test.mouse("drag",1,1.1,p,true)
+    assert(consumed==(when=="drag") and name==(when=="drag" and "restore" or nil))
+    assert(not test.mouse("drag",1,1.2,p))
+    assert(not test.mouse("drag",1,1.3,{x=0,y=100}))
+    assert(not test.path())
+    expectNone(test.mouse("up",1,1.4,p))
+    -- 下一次独立拖动仍允许从漏掉的按下恢复。
+    assert(test.mouse("drag",1,1.5,p))
+    assert(test.mouse("drag",1,1.6,{x=0,y=100}))
+    assert(action(test.mouse("up",1,1.7,p))=="close")
+end
+
+-- Option 拖动交还系统后漏掉右键松开，不能卡住后续独立的三指按压。
+local bypass=Sessions.new(cfg)
+assert(not bypass.mouse("down",1,0,p,true))
+assert(not bypass.mouse("drag",1,0.1,p,true))
+for i=1,3 do
+    bypass.touches(frame("began",3),i)
+    assert(bypass.mouse("down",0,i+0.1,p))
+    assert(action(bypass.mouse("up",0,i+0.2,p))=="close")
+    bypass.touches(frame("ended",3),i+0.3)
+end
+-- 开启轻触时，同样先保留双键取消，之后独立的轻触可从漏松键恢复。
+local tapAfterBypass=Sessions.new(setmetatable({threeFingerTap=true},{__index=cfg}))
+tapAfterBypass.mouse("down",1,0,p,true)
+tapAfterBypass.mouse("drag",1,0.1,p,true)
+tapAfterBypass.touches(frame("began",3),0.2,1)
+expectNone(tapAfterBypass.touches(frame("ended",3),0.3,1))
+tapAfterBypass.touches(frame("began",3),0.4)
+assert(action(tapAfterBypass.touches(frame("ended",3),0.5))=="close")
+
+-- 按下时已经有第四指，即使随后变成三指，也不能触发关闭。
+local four=Sessions.new(cfg)
+four.touches(frame("began",4),0)
+assert(not four.mouse("down",0,0.01,p))
+four.touches(frame("stationary",3),0.02,0)
+expectNone(four.mouse("up",0,0.12,p))
+
+-- 选定一指绘图后另一指移动不能抢走轨迹。指针开始移动时仍优先使用指针。
+local function pair(first,second)
+    return {count=2, points={{x=first,y=0.5},{x=second,y=0.5}}}
+end
+local drawing=require("gesture_drawing").new(p,pair(0.5,0.3))
+drawing.touch(pair(0.499,0.3))
+assert(not drawing.path())
+drawing.touch(pair(0.4,0.3))
+local path=drawing.path()
+assert(#path==2 and path[2].id==1)
+drawing.touch(pair(0.4,0.1))
+drawing.touch({count=1,points={[2]={x=0.6,y=0.5}}})
+assert(#path==2)
+drawing.touch(pair(0.5,0.1))
+assert(drawing.recognize(30)=="close")
+drawing.move({x=100,y=30})
+drawing.touch(pair(0.2,0.2))
+drawing.move(p)
+assert(drawing.path()~=path and drawing.recognize(30)=="switch")

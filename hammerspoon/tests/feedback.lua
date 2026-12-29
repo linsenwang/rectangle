@@ -16,9 +16,19 @@ local function nop() end
 local function timer() return {start = nop, stop = nop} end
 local function immediate(_, fn) fn() end
 local finish
+local revision, pastes, keyDelay = 0, 0
+local content = "中文\n"
+local focus = 21
+local editor = {pid=function() return 1 end, focusedWindow=function() return {id=function() return focus end} end}
 hs = {
+    application = {frontmostApplication = function() return editor end},
     timer = {new = timer, secondsSinceEpoch = function() return 1 end},
-    eventtap = {keyStroke = nop, new = nop, event = {types={}, properties={}}},
+    pasteboard = {changeCount = function() return revision end, getContents = function() return content end},
+    eventtap = {keyStroke = function(_, _, delay, target)
+        assert(target == editor)
+        pastes, keyDelay = pastes + 1, delay
+    end,
+        new = nop, event = {types={}, properties={}}},
     allowAppleScript = nop,
 }
 Shortcuts = {get = function(id) return {label = id} end, bind = nop}
@@ -27,6 +37,8 @@ AutoPolicy = {async = {run = function(_, _, cb) finish = cb end, after = immedia
 hs.alert = {defaultStyle = {textSize = 20}}
 hs.screen = {mainScreen = function() return {fullFrame = function() return {w=200} end} end}
 assert(Feedback.preview("中文预览测试", 160) == "中文预览…")
+hs.screen.mainScreen = function() return {fullFrame=function() error("已拔出") end} end
+assert(Feedback.preview("中文预览测试", 5) == "中文预览测…")
 hs.screen = nil
 
 local ocr = require("screenshot_ocr")
@@ -41,17 +53,73 @@ assert(output[#output] == "[ScreenshotOCR] 已复制 4 个字符")
 ocr.config.autoPaste = true
 ocr.trigger()
 finish(0, "中文", "")
-assert(shown == "✅ 已粘贴\n中文" and not table.concat(output):find("中文"))
+assert(shown == "✅ 已粘贴\n中文" and not table.concat(output):find("中文") and keyDelay == 0)
+-- 脚本写入剪贴板与退出通知到达之间也可能有新的复制操作。
+content = "另一条复制内容"
+ocr.trigger()
+finish(0, "识别结果", "")
+assert(pastes==1 and shown:find("已跳过自动粘贴"))
+content = "示例"
+local read = hs.pasteboard.getContents
+hs.pasteboard.getContents = function() error("剪贴板读取失败") end
+ocr.trigger()
+finish(0, "示例", "")
+assert(pastes==1 and shown:find("已跳过自动粘贴"))
+hs.pasteboard.getContents = read
 ocr.trigger()
 finish(1, "", "连接失败\n请重试")
 assert(shown == "❌ 识别失败\n连接失败 请重试")
 
+-- 自动粘贴有 150 ms 延迟，不能贴出用户刚复制的另一条内容或干扰下一次截图。
+local pasteLater
+AutoPolicy.async.after = function(delay, fn) assert(delay == 0.15) pasteLater = fn end
+-- 识别期间或取回长文本时切窗，均不能把结果发送给新窗口。
+ocr.trigger()
+focus = 23
+finish(0, "示例", "")
+pasteLater()
+assert(pastes == 1 and shown:find("原粘贴窗口"))
+hs.pasteboard.getContents = function() focus = 24 return content end
+ocr.trigger()
+finish(0, "示例", "")
+pasteLater()
+assert(pastes == 1 and shown:find("原粘贴窗口"))
+hs.pasteboard.getContents = read
+ocr.trigger()
+finish(0, "示例", "")
+focus = 22
+pasteLater()
+assert(pastes == 1 and shown:find("原粘贴窗口"))
+ocr.trigger()
+finish(0, "示例", "")
+ocr.config.autoPaste = false
+pasteLater()
+assert(pastes == 1 and shown:find("已跳过自动粘贴"))
+ocr.config.autoPaste = true
+ocr.trigger()
+finish(0, "示例", "")
+revision = revision + 1
+pasteLater()
+assert(pastes == 1 and shown:find("剪贴板已更改"))
+ocr.trigger()
+finish(0, "示例", "")
+ocr.trigger()
+pasteLater()
+assert(pastes == 1)
+finish(0, "", "")
+AutoPolicy.async.after = immediate
+
 -- 大型 JSONL 从末尾读取，节流期间不再解码；末行超过一个块时仍要读完整。
-local tick, clock, decoded = nil, 10, {}
-hs.timer.new = function(_, fn) tick = fn return timer() end
+local tick, clock, decoded, stops = nil, 10, {}, 0
+hs.timer.new = function(_, fn)
+    tick = fn
+    return {start=nop, stop=function() stops = stops + 1 end}
+end
 hs.timer.secondsSinceEpoch = function() return clock end
 hs.json = {decode = function(line)
     decoded[#decoded+1] = line
+    if line == "scanning" then return {p="scanning"} end
+    if line == "invalid" then return {p="stream", n={}, tail=true} end
     return {p="stream", n=#decoded, tail="预览"}
 end}
 ocr.trigger()
@@ -71,10 +139,44 @@ assert(#decoded == 1)
 clock = 11
 tick()
 assert(decoded[2] == long and shown:find("2 字"))
+clock = 12
+for _ = 1, 50 do tick() end
+assert(#decoded == 2)
 finish(0, "", "")
+assert(stops == 1)
+local staleTick = tick
+ocr.trigger()
+append("scanning")
+staleTick()
+assert(#decoded == 2)
+for _ = 1, 50 do tick() end
+assert(#decoded == 3 and shown == "⏳ 识别中…")
+append("invalid")
+clock = 13
+tick()
+append("valid")
+clock = 14
+tick()
+assert(shown:find("5 字"))
+finish(0, "", "")
+ocr.config.livePreview = false
+ocr.trigger()
+append("stream")
+tick()
+assert(stops == 3)
+finish(0, "", "")
+assert(stops == 3)
 
 local status, failStop, down, up, fire
 local now, sent = 0, {}
+local timeouts = {}
+AutoPolicy.async.after = function(delay, fn)
+    assert(delay == 1.5)
+    local t = {fire=fn, stop=function(self) self.stopped = true end}
+    timeouts[#timeouts+1] = t
+    return t
+end
+AutoPolicy.async.cancel = function(t) if t then t:stop() end end
 hs.timer.absoluteTime = function() return now end
 hs.timer.doAfter = function(delay, fn)
     assert(delay == 1.0)
@@ -87,7 +189,7 @@ Shortcuts.bind = function(id, press, release)
     down, up = press, release
     return {enable=nop, disable=nop}
 end
-CapsWriterConfig = {host="localhost", port=1, statusPort=2, alertTimeout=0.8, triggerButton=4, keyEnabled=true}
+CapsWriterConfig = {host="localhost", port=1, statusPort=2, pingTimeout=1.5, alertTimeout=0.8, triggerButton=4, keyEnabled=true}
 hs.socket = {udp = {
     server = function(port, callback)
         status = callback
@@ -95,11 +197,13 @@ hs.socket = {udp = {
     end,
     new = function(cb)
         return {
-            send = function(_, cmd)
+            send = function(self, cmd, _, _, tag, onSent)
                 if cmd == "STOP" and failStop then error("mock") end
                 if cmd ~= "PING" then sent[#sent + 1] = cmd end
+                if onSent then onSent(tag) end
+                return self
             end,
-            receive = function() cb("PONG") end, close = nop,
+            receive = function(self) cb("PONG") return self end, close = nop,
         }
     end,
 }}
@@ -179,23 +283,186 @@ writer.config.autoStart = true
 writer.config.clientWorkDir, writer.config.clientPython = "/mock", "/mock/python"
 writer.config.clientScript, writer.config.clientLog, writer.config.startTimeout = "fake.py", "log", 10
 local cleanups, spawns, poll = {}, 0
-hs.socket.udp.new = function() error("模拟无应答") end
 AutoPolicy.async.run = function(path, args, cb)
     assert(path == "/bin/sh" and args[2]:find("lsof"))
     cleanups[#cleanups+1] = cb
 end
 hs.execute = function() spawns = spawns + 1 end
 hs.timer.doEvery = function(_, fn) poll = fn return timer() end
+-- 探测 socket 本地故障时，不得把客户端当成失联并执行清理脚本。
+local function chain(self) return self end
+hs.socket.udp.new = function() error("模拟创建失败") end
 writer.start()
 writer.stop()
+hs.socket.udp.new = function() return {send=nop, receive=chain, close=nop} end
 writer.start()
+writer.stop()
+hs.socket.udp.new = function() return {send=chain, receive=nop, close=nop} end
+writer.start()
+assert(timeouts[#timeouts].stopped)
+timeouts[#timeouts].fire()
+writer.stop()
+assert(#cleanups == 0)
+hs.socket.udp.new = function() return {send=chain, receive=chain, close=nop} end
+local function startAndTimeOut()
+    writer.start()
+    assert(not timeouts[#timeouts].stopped)
+    timeouts[#timeouts].fire()
+end
+startAndTimeOut()
+writer.stop()
+startAndTimeOut()
 cleanups[1](0, "", "")
 assert(spawns == 0 and #cleanups == 2)
 cleanups[2](-1, "", "timeout")
 assert(spawns == 0)
 writer.stop()
-writer.start()
+startAndTimeOut()
 cleanups[3](0, "", "")
 assert(spawns == 1 and poll)
 writer.stop()
+
+-- 启动探测和同一时刻的按键共用一次 PING。停止后不能再发录音命令或远程指令。
+local probes, jobs, mouse, lastSend = {}, {}
+sent, timeouts = {}, {}
+hs.socket.udp.new = function(cb)
+    local socket = {
+        reply = cb, receive = chain, close = function(self) self.closed = true end,
+        send = function(self, cmd, _, _, tag, sentCallback)
+            if cmd == "PING" then return self end
+            sent[#sent+1] = cmd
+            lastSend = {socket=self, tag=tag, onSent=sentCallback}
+            return self
+        end,
+    }
+    if cb then probes[#probes+1] = socket end
+    return socket
+end
+AutoPolicy.async.run = function(path, args, cb)
+    jobs[#jobs+1] = {path=path, args=args, finish=cb}
+end
+hs.eventtap.event.types = {otherMouseDown=1, otherMouseUp=2}
+hs.eventtap.new = function(_, callback)
+    local enabled = false
+    mouse = function(kind)
+        callback({getProperty=function() return 4 end, getType=function() return kind end})
+    end
+    return {
+        isEnabled=function() return enabled end,
+        start=function() enabled = true end,
+        stop=function() enabled = false end,
+    }
+end
+CapsWriterConfig.mouseEnabled, CapsWriterConfig.pingTimeout = true, 1.5
+CapsWriterConfig.remoteEnabled, CapsWriterConfig.remoteHost = true, "mock"
+CapsWriterConfig.remotePort, CapsWriterConfig.remoteTimeout = 1234, 10
+CapsWriterConfig.remoteWorkDir, CapsWriterConfig.remoteService = "/mock", "mock"
+poll()
+assert(#probes == 0)
+package.loaded.capswriter = nil
+writer = require("capswriter")
+mouse(1)
+assert(#probes == 1 and #timeouts == 1)
+writer.stop()
+assert(probes[1].closed and timeouts[1].stopped)
+local stopped, oldStatus = shown, status
+oldStatus("STATUS:DONE|过期")
+assert(shown == stopped)
+writer.start()
+probes[1].reply("PONG stale 9999")
+timeouts[1].fire()
+assert(#jobs == 0 and #sent == 0)
+probes[2].reply("PONG")
+assert(probes[2].closed and timeouts[2].stopped and jobs[1].path == "/usr/bin/nc")
+assert(jobs[1].args[4] == "mock" and jobs[1].args[5] == "1234")
+writer.stop()
+writer.start()
+probes[3].reply("PONG server 4567")
+assert(#jobs == 2 and jobs[2].args[4] == "server" and jobs[2].args[5] == "4567")
+jobs[1].finish(1, "", "")
+assert(#jobs == 2)
+jobs[2].finish(1, "", "")
+assert(#jobs == 3 and jobs[3].path == "/usr/bin/ssh")
+writer.stop()
+writer.start()
+probes[4].reply("PONG")
+assert(#jobs == 3)  -- SSH 仍在执行，不应重复启动远程服务。
+writer.stop()
+stopped = shown
+jobs[3].finish(0, "READY", "")
+assert(shown == stopped)
+
+-- 松键先于探测返回时不应补录。其他来源的松键也不能中断已开始的录音。
+writer.config.remoteEnabled = false
+writer.start()
+mouse(1)
+mouse(2)
+probes[5].reply("PONG")
+assert(#sent == 0)
+down()
+fire()
+mouse(1)
+mouse(2)
+probes[6].reply("PONG")
+mouse(2)
+assert(table.concat(sent, ",") == "PRIME,START")
+up()
+mouse(1)
+probes[7].reply("PONG")
+assert(writer.isCapturing())
+writer.stop()
+assert(not writer.isCapturing() and table.concat(sent, ",") == "PRIME,START,STOP,START,STOP")
+-- UDP close 会丢弃待发送的包，停用时等 STOP 发出再关套接字。超时也要回收。
+assert(not lastSend.socket.closed)
+lastSend.onSent(lastSend.tag)
+assert(lastSend.socket.closed and timeouts[#timeouts].stopped)
+writer.start()
+down()
+writer.stop()
+assert(sent[#sent] == "UNPRIME" and not lastSend.socket.closed)
+timeouts[#timeouts].fire()
+assert(lastSend.socket.closed)
+lastSend.onSent(lastSend.tag)
+
+-- 加载时 PING 丢失，长按开始时客户端已经上线，旧超时不能再触发清理。
+writer.config.autoStart = true
+sent = {}
+local jobCount = #jobs
+writer.start()
+local previous, deadline = probes[#probes], timeouts[#timeouts]
+now = now + 200000000
+down()
+now = now + 1050000000
+fire()
+assert(previous.closed and deadline.stopped and previous ~= probes[#probes])
+probes[#probes].reply("PONG")
+local start = lastSend
+previous.reply("PONG")
+deadline.fire()
+up()
+writer.stop()
+writer.stop()
+assert(#jobs == jobCount and table.concat(sent, ",") == "PRIME,START,STOP")
+-- 刚松开就停用，迟到的 START 发送回调不能提前关闭仍在发送 STOP 的 socket。
+start.onSent(start.tag)
+assert(not lastSend.socket.closed)
+lastSend.onSent(lastSend.tag)
+assert(lastSend.socket.closed and timeouts[#timeouts].stopped)
+
+-- 绑定重试的回调即使已入队，也不能在停止后重新监听。
+local binds, released = 0, 0
+hs.socket.udp.server = function()
+    binds = binds + 1
+    return {
+        receive=function(self) if binds == 1 then return self end end,
+        info=function() return {localPort=0} end,
+        close=function() released = released + 1 end,
+    }
+end
+writer.start()
+poll()
+assert(binds == 2 and released == 2)
+writer.stop()
+poll()
+assert(binds == 2)
 originalPrint("feedback OK")

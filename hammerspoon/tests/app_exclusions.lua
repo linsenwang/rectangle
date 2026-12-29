@@ -76,6 +76,7 @@ btt = false
 sync()
 assert(listener.enabled and not handle(mouse(T.rightMouseUp)))
 activate(remote)
+local oldWatcher = watch
 AppExclusionsConfig.apps = {}
 exclusions.refresh()
 assert(listener.enabled and not exclusions.frontmost("snap") and stops == 1)
@@ -83,7 +84,13 @@ assert(lookups == 1, "清空规则时无需读取前台")
 gestures.stop()
 AppExclusionsConfig.apps = {Editor=true}
 exclusions.refresh()
+oldWatcher("Editor", 1, editor)
+assert(not exclusions.frontmost("snap"), "已停用的监听器不能按新规则暂停前台应用")
+watch("Editor", 1)
+assert(not exclusions.frontmost("snap"), "回查到前台应用后不能混用旧事件的名称")
 activate(editor)
+oldWatcher("Remote Desktop", 1, remote)
+assert(exclusions.frontmost("snap"), "迟到的旧事件不能解除当前应用的暂停")
 activate(remote)
 assert(not listener.enabled, "手动停止后不能被切换应用重新打开")
 print("app_exclusions OK")

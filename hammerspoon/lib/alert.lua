@@ -130,15 +130,17 @@ function Alert.show(message, opts)
         atScreenEdge = opts.edge or 1,   -- 默认顶部贴边
     }
     if opts.align then
-        style.textStyle = { alignment = opts.align }
+        style.textStyle = { paragraphStyle = { alignment = opts.align } }
     end
 
-    local screenObj = hs.screen.mainScreen()
+    local available, screenObj = pcall(hs.screen.mainScreen)
+    if not available or not screenObj then return nil end
     local ok, uuid = pcall(hs.alert.show, message, style, screenObj, opts.timeout or Alert.defaultTimeout)
     if ok then
         channels[channel] = uuid
         if style.atScreenEdge == 1 and screenObj then
-            shiftBelowNotch(uuid, screenObj)
+            -- 弹窗已显示；此时主屏拔出只需跳过刘海避让，不能打断调用者的后续工作。
+            pcall(shiftBelowNotch, uuid, screenObj)
         end
         return uuid
     end

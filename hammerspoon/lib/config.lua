@@ -199,7 +199,7 @@ EdgeDockConfig = {
     bottomMargin = 6,   -- 底部边距（距离屏幕下边缘）
     barGap = 10,        -- 小条之间的空隙（像素）
     barRightOffset = 3, -- 小条距离屏幕右边缘的偏移（像素）
-    hoverDelay = 0,     -- 进入槽位到滑出的秒数
+    hoverDelay = 0,     -- 进入槽位到显示的秒数
     autoReopen = true,  -- 允许自动重开已关闭的应用或微信主窗口
     appRules = {
         -- ["WeChat"] = {hoverDelay=0.18, hideDelay=0.3, autoReopen=false},

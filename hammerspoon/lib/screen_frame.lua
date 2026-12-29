@@ -29,12 +29,12 @@ if not originalFrame then
     return
 end
 
-local cache = {}       -- screenId -> {x, y, w, h}（Hammerspoon 全局坐标）
+local cache, screenCount = {}, 0  -- screenId -> 可用区域和当时的完整屏幕边界
 local async = AutoPolicy.async
 local cacheAt = -math.huge
 local querying = false
-local pending, retryTimer
-local changeTimers = {}
+local pending, retryTimer, scheduled, sleeping
+local menuTimers = {}
 
 -- 必须起一个独立的 osascript 进程：hs.osascript.javascript 是在
 -- Hammerspoon 进程内用 NSAppleScript 跑的，读到的 NSScreen 值和
@@ -90,10 +90,12 @@ local function updateCache(out)
         if not screen then return nil end
         byId[item.id] = nil
         local full = screen:fullFrame()
-        if full.w ~= item.fullW or full.h ~= item.fullH or item.w <= 0 or item.h <= 0 then return nil end
+        if full.w ~= item.fullW or full.h ~= item.fullH
+            or not (item.left >= 0 and item.w > 0 and item.left + item.w <= full.w)
+            or not (item.top >= 0 and item.h > 0 and item.top + item.h <= full.h) then return nil end
         local rect = {
             x = full.x + item.left, y = full.y + item.top,
-            w = item.w, h = item.h,
+            w = item.w, h = item.h, full = full,
         }
         if not sameRect(cache[item.id], rect) then changed = true end
         nextCache[item.id] = rect
@@ -101,7 +103,7 @@ local function updateCache(out)
     for id in pairs(cache) do
         if not nextCache[id] then changed = true end
     end
-    cache, cacheAt = nextCache, hs.timer.secondsSinceEpoch()
+    cache, screenCount, cacheAt = nextCache, #screens, hs.timer.secondsSinceEpoch()
     return changed
 end
 
@@ -144,13 +146,19 @@ local function query()
 end
 
 function M.refresh(force, reason, reapply, attempt)
-    if not force and hs.timer.secondsSinceEpoch() - cacheAt < 0.5 then return end
-    async.cancel(retryTimer)
-    retryTimer = nil
-    if pending then
-        pending.reapply = pending.reapply or reapply
+    if sleeping then return end
+    if not force then
+        local age = hs.timer.secondsSinceEpoch() - cacheAt
+        if age >= 0 and age < 0.5 then return end
+    end
+    -- 启动校正、轮询或菜单栏补检恰好遇到切屏时，一并等到屏幕稳定再查询。
+    local request = scheduled or pending
+    if request then
+        request.reapply = request.reapply or reapply
         return
     end
+    async.cancel(retryTimer)
+    retryTimer = nil
     pending = {reason = reason or "刷新", reapply = reapply, attempt = attempt or 0}
     if not querying then query() end
 end
@@ -162,6 +170,7 @@ local function settling()
 end
 
 local function schedulePoll()
+    if sleeping then return end
     async.cancel(M.pollTimer)
     M.pollTimer = async.after(settling() and 60 or 300, function()
         M.pollTimer = nil
@@ -181,38 +190,95 @@ local function beginSettling()
     M.settle(180)
 end
 
-local function scheduleChange(reason, delays, reapply)
+-- 切屏可能连续上报几十次，反复启动同一个去抖计时器，避免为每次事件创建原生对象。
+local function changeTimer(delay)
+    local timer
+    timer = hs.timer.delayed.new(delay, function()
+        local request = scheduled
+        if not request or request.timer ~= timer then return end
+        scheduled = nil
+        M.refresh(true, request.reason, request.reapply)
+    end)
+    return timer
+end
+
+local displayChange = changeTimer(0.4)
+local menuChange = changeTimer(0.2)
+
+local function cancelChange()
     pending = nil
     async.cancel(retryTimer)
-    retryTimer = nil
-    for _, timer in pairs(changeTimers) do async.cancel(timer) end
-    changeTimers = {}
-    for i, delay in ipairs(delays) do
-        changeTimers[i] = async.after(delay, function()
-            changeTimers[i] = nil
-            M.refresh(true, reason, reapply)
-        end)
+    if scheduled then scheduled.timer:stop() end
+    retryTimer, scheduled = nil, nil
+end
+
+local function scheduleChange(reason, timer, reapply)
+    if sleeping then return end
+    if not scheduled or scheduled.timer ~= timer then
+        local previous = scheduled or pending
+        cancelChange()
+        scheduled = {timer = timer, reapply = previous and previous.reapply}
     end
+    scheduled.reason = reason
+    scheduled.reapply = scheduled.reapply or reapply
+    timer:start()
+end
+
+local function cancelMenuChecks()
+    for _, timer in pairs(menuTimers) do async.cancel(timer) end
+    menuTimers = {}
 end
 
 -- 部分应用更新 NSScreen 较晚，先刷新缓存再按属性重排，避免在旧高度上反复写窗口。
 function M.menuBarChanged()
+    if sleeping then return end
     beginSettling()
-    -- 先争取赶在显示器事件的重排前刷新，再给更新较慢的应用两次机会。
-    scheduleChange("菜单栏变化", {0.2, 3, 10}, true)
+    scheduleChange("菜单栏变化", menuChange, true)
+    -- 菜单栏显隐本身也会触发屏幕事件，不能让这些事件取消慢应用的两次补检。
+    cancelMenuChecks()
+    for i, delay in ipairs({3, 10}) do
+        menuTimers[i] = async.after(delay, function()
+            menuTimers[i] = nil
+            M.refresh(true, "菜单栏变化", true)
+        end)
+    end
 end
 
-M.screenWatcher = hs.screen.watcher.new(function()
-    cache, cacheAt = {}, -math.huge
-    scheduleChange("显示器变化", {0.4})
-end)
+local function displayChanged()
+    if cacheAt ~= -math.huge then cache, cacheAt = {}, -math.huge end
+    scheduleChange("显示器变化", displayChange)
+end
+
+-- 快捷键可能比显示器通知更早到达。复用选屏已读到的完整边界，避免按旧分辨率摆放。
+function M.observeGeometry(screens, full)
+    if cacheAt == -math.huge then return end
+    if #screens ~= screenCount then return displayChanged() end
+    for i, screen in ipairs(screens) do
+        local previous = cache[screen:id()]
+        if not previous or not sameRect(previous.full, full[i]) then return displayChanged() end
+    end
+end
+
+M.screenWatcher = hs.screen.watcher.new(displayChanged)
 M.screenWatcher:start()
 
 M.wakeWatcher = hs.caffeinate.watcher.new(function(event)
-    if event == hs.caffeinate.watcher.systemDidWake
+    if event == hs.caffeinate.watcher.systemWillSleep then
+        sleeping = true
+        cache, cacheAt = {}, -math.huge
+        cancelChange()
+        cancelMenuChecks()
+        async.cancel(M.pollTimer)
+        M.pollTimer = nil
+    elseif event == hs.caffeinate.watcher.systemDidWake
         or event == hs.caffeinate.watcher.screensDidWake
         or event == hs.caffeinate.watcher.sessionDidBecomeActive then
-        scheduleChange("唤醒", {1})
+        if sleeping then
+            sleeping = false
+            schedulePoll()
+        end
+        -- 争取在 WindowProfile 的 1 秒唤醒重排前取到最新可用区域。
+        scheduleChange("唤醒", displayChange)
     end
 end)
 M.wakeWatcher:start()

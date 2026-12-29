@@ -89,17 +89,27 @@ function M.refresh()
     compile(config.apps, rules)
     compile(config.panelApps, panel)
     if not next(rules) and not next(panel) then
-        if watcher then watcher:stop() watcher = nil end
+        if watcher then
+            local old = watcher
+            watcher = nil
+            old:stop()
+        end
         update(nil)
         return
     end
     if not watcher then
         local events = hs.application.watcher
-        watcher = events.new(function(name, event, app)
-            if event == events.activated then
-                update(app or hs.application.frontmostApplication(), name)
+        local current
+        current = events.new(function(name, event, app)
+            if watcher ~= current or event ~= events.activated then return end
+            -- 没有应用对象时，不能把旧事件里的名称配给刚切换到前台的新应用。
+            if not app then
+                app = hs.application.frontmostApplication()
+                if app then name = nil end
             end
+            update(app, name)
         end)
+        watcher = current
         watcher:start()
     end
     update(hs.application.frontmostApplication())

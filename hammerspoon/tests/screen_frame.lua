@@ -1,6 +1,6 @@
 -- 在 hammerspoon/ 下执行 lua tests/screen_frame.lua。虚拟时间、任务和屏幕，不会改变系统设置。
 package.path = "./lib/?.lua;" .. package.path
-local time, queue = 0, {}
+local time, queue, timerCreations = 0, {}, 0
 local function after(delay, fn)
     local timer = { at = time + delay, fn = fn }
     function timer:stop() self.stopped = true end
@@ -21,6 +21,7 @@ local function advance(seconds)
 end
 
 local function delayed(delay, fn)
+    timerCreations = timerCreations + 1
     local timer
     return {
         start = function()
@@ -42,7 +43,7 @@ end
 local external, hidden, fullscreen, offline = false, false, false, false
 local prefReads, scriptReads, writes = 0, 0, {}
 local screenReads, denyRead, fallbackReads = 0, false, 0
-local prefDelay = 0.05
+local prefDelay, prefCode, fallbackCode = 0.05, 0, 0
 local screenID = 1
 local screen = {
     id = function() return screenID end,
@@ -52,13 +53,17 @@ local screen = {
 local mt = {frame = function() return {y = -1} end}
 local frames = {}
 hs = {
-    timer = {doAfter = after, delayed = {new = delayed}, secondsSinceEpoch = function() return time end},
+    timer = {doAfter = function(delay, fn)
+        timerCreations = timerCreations + 1
+        return after(delay, fn)
+    end, delayed = {new = delayed}, secondsSinceEpoch = function() return time end},
     screen = {allScreens = function()
         screenReads = screenReads + 1
         return offline and {} or {screen}
     end, watcher = {new = watcher}},
     application = {watcher = {new = watcher, activated = 1}},
-    caffeinate = {watcher = {new = watcher, systemDidWake = 2}},
+    caffeinate = {watcher = {new = watcher, systemWillSleep = 1, systemDidWake = 2,
+        screensDidWake = 3, sessionDidBecomeActive = 4}},
     getObjectMetatable = function() return mt end,
     geometry = {rect = function(x,y,w,h) return {x=x,y=y,w=w,h=h} end},
     json = {decode = function(out)
@@ -87,13 +92,13 @@ hs = {
                 assert(args[1] == "read")
                 if args[3] == "_HIHideMenuBar" then
                     fallbackReads = fallbackReads + 1
-                    local response = hidden and "1" or "0"
-                    after(0.5, function() cb(0, response) end)
+                    local response, code = hidden and "1" or "0", fallbackCode
+                    after(0.5, function() cb(code, response) end)
                     return true
                 end
                 prefReads = prefReads + 1
-                local response = fullscreen and "1" or "0"
-                after(prefDelay, function() cb(0, response) end)
+                local response, code = fullscreen and "1" or "0", prefCode
+                after(prefDelay, function() cb(code, response) end)
             else
                 assert(path == "/usr/bin/osascript")
                 table.insert(frames, cb)
@@ -193,6 +198,97 @@ screenID = 2
 policy.screenWatcher.fire()
 advance(2)
 assert(not MenuBarAutoHide.isManual() and hidden and #writes == 5)
+
+-- defaults 读取较慢时，连续切换应用不可反复废弃正在进行的查询。
+reads = prefReads
+local scripts = scriptReads
+prefDelay = 1.5
+policy:refresh()
+for _ = 1, 2 do
+    policy.appWatcher.fire(nil, hs.application.watcher.activated)
+    advance(0.7)
+end
+assert(prefReads == reads + 1, "慢查询尚未结束就启动了重复的 defaults")
+advance(4)
+assert(prefReads == reads + 2 and scriptReads == scripts + 2, "应用切换只应补查最终状态一次")
+
+-- 授权失败后的异步回退也属于同一次读取，不能被应用切换打断。
+reads = prefReads
+prefDelay, denyRead = 0.8, true
+policy:refresh()
+advance(0.5)
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+advance(0.7)
+assert(prefReads == reads + 1)
+denyRead = false
+advance(3)
+assert(prefReads == reads + 2)
+
+-- 两种 defaults 读取失败均需释放请求，下一次应用切换才能继续检查。
+prefDelay = 0.05
+for _, fallback in ipairs({false, true}) do
+    reads = prefReads
+    denyRead, prefCode, fallbackCode = fallback, fallback and 0 or 2, 2
+    policy:refresh()
+    advance(1)
+    assert(not policy.request and not policy.verifyTimer)
+    denyRead, prefCode, fallbackCode = false, 0, 0
+    policy.appWatcher.fire(nil, hs.application.watcher.activated)
+    advance(1)
+    assert(prefReads == reads + 2)
+end
+
+-- 睡眠期间清理尚未返回的读取。切屏和唤醒连续到达，只在稳定后检查一次。
+policy:refresh()
+reads, scripts = prefReads, scriptReads
+policy.wakeWatcher.fire(hs.caffeinate.watcher.systemWillSleep)
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+advance(1)
+assert(prefReads == reads and scriptReads == scripts)
+policy.wakeWatcher.fire(hs.caffeinate.watcher.systemDidWake)
+policy.screenWatcher.fire()
+advance(2)
+assert(prefReads == reads)
+advance(2)
+assert(prefReads == reads + 1 and scriptReads == scripts + 1)
+
+-- 唤醒检查时还没有显示器。列表恢复后即使系统没再发切屏事件也应补查一次。
+reads, offline = prefReads, true
+policy.wakeWatcher.fire(hs.caffeinate.watcher.systemDidWake)
+advance(3.1)
+assert(prefReads == reads and policy.pendingReason)
+offline = false
+advance(1)
+assert(prefReads == reads + 1 and not policy.pendingReason)
+
+-- 设置返回成功但读回未生效，且每次写入都触发同屏变化，依然必须在五次尝试后停止。
+local runScript, attempts = hs.osascript.applescript, 0
+hidden = false
+hs.osascript.applescript = function(cmd)
+    if cmd:find("to get") then return true, hidden end
+    attempts = attempts + 1
+    after(0.02, policy.screenWatcher.fire)
+    return true
+end
+policy:refresh()
+advance(120)
+assert(attempts==5 and not policy.verifyTimer and not policy.pendingReason)
+policy.appWatcher.fire(nil, hs.application.watcher.activated)
+advance(3)
+assert(attempts==5, "同一偏好不生效时切换应用不能重开一轮写入")
+hs.osascript.applescript = runScript
+hidden = true
+policy:refresh()
+advance(1)
+assert(not policy.verifyAttempts, "偏好已生效时重置重试次数")
+
+local oldApp = policy.appWatcher
+policy:stop()
+policy:start()
+reads = prefReads
+oldApp.fire(nil, hs.application.watcher.activated)
+advance(1)
+assert(prefReads == reads, "上一轮监听器不应触发新的查询")
 policy:stop()
 screenID = 1
 
@@ -207,7 +303,9 @@ local function top() return mt.frame(screen).y end
 dofile("lib/screen_frame.lua")
 ScreenFrame.refresh(true)
 assert(#frames == 1 and top() == -1)
-for _ = 1, 4 do ScreenFrame.screenWatcher.fire() end
+local created = timerCreations
+for _ = 1, 100 do ScreenFrame.screenWatcher.fire() end
+assert(timerCreations == created, "连续切屏应复用去抖计时器")
 advance(0.5)
 assert(#frames == 1)
 frames[1](0, "10")
@@ -251,4 +349,73 @@ advance(299)
 assert(#frames == settled, "稳定后仍在高频查询")
 advance(1)
 assert(#frames == settled + 1)
+frames[#frames](0, "20")
+
+-- 系统时间回拨后仍可主动刷新。屏幕内缩量越界时保留原缓存并自动重试。
+local now = time
+time = time - 5
+ScreenFrame.refresh()
+assert(#frames == settled + 2)
+frames[#frames](0, "-1")
+assert(top() == 30)
+advance(1.1)
+assert(#frames == settled + 3)
+frames[#frames](0, "20")
+time = now
+
+-- 菜单栏显隐引起后续屏幕事件。去抖期间碰巧到期的刷新须合并，3 秒和 10 秒补检仍保留。
+local before, applied = #frames, reflows
+ScreenFrame.menuBarChanged()
+advance(0.1)
+for _ = 1, 5 do ScreenFrame.screenWatcher.fire() end
+ScreenFrame.refresh(true, "轮询", true)
+assert(#frames == before)
+for i, delay in ipairs({0.5, 2.5, 7}) do
+    advance(delay)
+    assert(#frames == before + i)
+    frames[#frames](0, "0")
+    assert(reflows == applied + i)
+end
+
+-- 睡眠取消补检、轮询和已有请求。旧 osascript 迟到也不能写回睡眠前的坐标。
+ScreenFrame.menuBarChanged()
+advance(0.25)
+before = #frames
+local events = hs.caffeinate.watcher
+ScreenFrame.wakeWatcher.fire(events.systemWillSleep)
+ScreenFrame.screenWatcher.fire()
+ScreenFrame.refresh(true)
+frames[before](0, "25")
+advance(305)
+assert(top() == -1 and #frames == before)
+ScreenFrame.wakeWatcher.fire(events.systemDidWake)
+ScreenFrame.wakeWatcher.fire(events.screensDidWake)
+ScreenFrame.wakeWatcher.fire(events.sessionDidBecomeActive)
+advance(0.6)
+assert(#frames == before + 1)
+frames[#frames](0, "15")
+assert(top() == 25)
+advance(299)
+assert(#frames == before + 1)
+advance(1)
+assert(#frames == before + 2)
+frames[#frames](0, "15")
+
+-- 系统尚未发出屏幕事件，快捷键已读到新的完整边界。只用已有读数，当场回退原生区域。
+local count, scans = #frames, screenReads
+local all = {screen}
+ScreenFrame.observeGeometry(all, {screen:fullFrame()})
+assert(top()==25 and screenReads==scans)
+local altered = {x=-1440,y=10,w=1440,h=900}
+for _=1,100 do ScreenFrame.observeGeometry(all, {altered}) end
+assert(top()==-1 and screenReads==scans and #frames==count)
+advance(0.5)
+assert(#frames==count+1)
+frames[#frames](0, "15")
+assert(top()==25)
+ScreenFrame.observeGeometry(all, {{x=0,y=10,w=1600,h=900}})
+assert(top()==-1, "相同分辨率也要处理原点变化")
+ScreenFrame.screenWatcher.fire()
+advance(0.5)
+assert(#frames==count+2, "观察结果与稍后到达的真实通知应合并")
 print("screen_frame OK")

@@ -53,6 +53,11 @@ KeyboardLockConfig={toggleMods={"alt","ctrl"},toggleKey="2"}
 assert(#dofile("lib/shortcuts.lua").problems==1)
 
 local devices, watch, active, scans = {}, nil, false, 0
+os.time = function() return 1000 end
+local power = {systemWillSleep=1, systemDidWake=2, new=function(fn)
+    return {fire=fn, start=function(self) return self end, stop=function(self) self.stopped=true end}
+end}
+hs.caffeinate = {watcher=power}
 hs.audiodevice = {
     watcher={isRunning=function() return active end,
         setCallback=function(fn) watch=fn if not fn then active=false end end,
@@ -75,18 +80,63 @@ assert(not action.active and not IloudReconnect.pendingAction)
 devices={{name=function() return "iLoud Micro-Monitor" end}}
 watch("dev#")
 check:fire()
+-- 确认新接入后，1.5 秒到期时列表暂不可读，只安排一次补查。
+local connected = devices
+devices=nil
 IloudReconnect.pendingAction:fire()
+local retry = assert(IloudReconnect.pendingAction)
+devices=connected
+watch("dOut")
+check:fire()
+assert(IloudReconnect.pendingAction==retry and retry.delay==1.5)
+retry:fire()
 assert(task.args[1]=="--disconnect")
 task.callback(0)
 timers[#timers]:fire()
 assert(task.args[1]=="--connect")
 task.callback(0)
+-- 已连接的音箱，列表或设备名暂不可读，恢复读取不能被当作再次接入。
+local function audioChange(value)
+    devices = value
+    watch("dev#")
+    check:fire()
+end
+audioChange(nil)
+audioChange(connected)
+assert(not IloudReconnect.pendingAction)
+audioChange({{name=function() error("temporary") end}})
+audioChange(connected)
+assert(not IloudReconnect.pendingAction)
+local function waitForAudio()
+    audioChange({})
+    audioChange(connected)
+    audioChange({{name=function() return nil end}})
+    IloudReconnect.pendingAction:fire()
+    return assert(IloudReconnect.pendingAction)
+end
+waitForAudio():fire()
+assert(not IloudReconnect.pendingAction, "音频列表长期不可读时不能反复轮询")
+action=waitForAudio()
+audioChange({})
+assert(not action.active and not IloudReconnect.pendingAction)
+action=waitForAudio()
+IloudReconnect.powerWatcher.fire(power.systemWillSleep)
+assert(not action.active and not IloudReconnect.pendingAction)
+IloudReconnect.powerWatcher.fire(power.systemDidWake)
+audioChange(connected)
+assert(not IloudReconnect.pendingAction)
+action=waitForAudio()
+local previousWatch = watch
 IloudReconnect.stopWatching()
-assert(not active)
+assert(not action.active and not IloudReconnect.pendingAction)
+previousWatch("dev#")
+local before = scans
+check.fn() -- 旧监听器和停止前已排队的回调
+assert(not active and not check.active and scans==before)
 print("core OK")
 
 -- 网线插拔的多次系统事件只安排一次检查；异步读取期间离线不得打开蓝牙。
-local wired, ssid, networkEvent = false, nil, nil
+local wired, ssid, networkEvent, networkScans = false, nil, nil, 0
 local store = {
     monitorKeys = function(self, keys, pattern)
         assert(pattern and #keys==2)
@@ -94,6 +144,7 @@ local store = {
     end,
     setCallback = function(self, fn) networkEvent=fn return self end,
     start = function(self) return self end,
+    stop = function() end,
 }
 hs.timer.doEvery=function(d,fn) return timer(d,fn):start() end
 hs.wifi = {
@@ -103,7 +154,7 @@ hs.wifi = {
 }
 hs.network = {
     configuration={open=function() return store end},
-    interfaces=function() return {"en0","en1"} end,
+    interfaces=function() networkScans=networkScans+1 return {"en0","en1"} end,
     interfaceDetails=function()
         return {Link={Active=wired},IPv4={Addresses={"192.168.8.12"}}}
     end,
@@ -119,9 +170,72 @@ assert(task.args[1]=="--power")
 wired=false
 task.callback(0,"0")
 assert(task.args[1]=="--power")
+assert(networkScans==2, "启动与接入各枚举一次，延迟复核只查目标网卡")
 ssid="TP-Link_1145"
 BluetoothAutoOn.watcher:fire()
 timers[#timers]:fire()
 task.callback(0,"0")
 assert(task.args[1]=="-p" and task.args[2]=="1")
+
+-- 启动时网线在线，延迟到期前或 blueutil 返回前拔线，不能因两个 nil 相等误开蓝牙。
+local function reloadNetwork()
+    dofile("lib/bluetooth_auto_on.lua")
+    local delay = timers[#timers]
+    assert(delay.delay==3)
+    return delay
+end
+local function disconnect()
+    wired=false
+    networkEvent()
+    BluetoothAutoOn.wiredDebounce:fire()
+end
+local previous = task
+ssid, wired = nil, true
+local pending = reloadNetwork()
+disconnect()
+pending:fire()
+assert(task==previous)
+wired=true
+reloadNetwork():fire()
+previous=task
+assert(previous.args[1]=="--power")
+disconnect()
+wired=true -- 再次插上，但新的网络通知尚未到达。
+previous.callback(0,"0")
+assert(task==previous)
+
+-- 上次读取结果晚于 Wi-Fi 再次接入、模块重启或睡眠，只有当前请求可以继续。
+ssid,wired="ResNet",false
+reloadNetwork():fire()
+previous=task
+ssid=nil
+BluetoothAutoOn.watcher.fn()
+ssid="ResNet"
+BluetoothAutoOn.watcher.fn()
+pending=timers[#timers]
+previous.callback(0,"0")
+assert(task==previous)
+pending:fire()
+previous=task
+local oldWatcher = BluetoothAutoOn.watcher
+pending=reloadNetwork()
+oldWatcher.fn()
+previous.callback(0,"0")
+assert(task==previous)
+pending:fire()
+previous=task
+BluetoothAutoOn.powerWatcher.fire(power.systemWillSleep)
+previous.callback(0,"0")
+assert(task==previous)
+BluetoothAutoOn.powerWatcher.fire(power.systemDidWake)
+timers[#timers]:fire()
+assert(task~=previous and task.args[1]=="--power")
+task.callback(0,"0")
+assert(task.args[1]=="-p")
+previous=task
+ssid=nil
+BluetoothAutoOn.watcher.fn()
+task.callback(1,"","Bluetooth API access denied")
+assert(task==previous, "离开网络后迟到的错误不能再打开系统设置")
+BluetoothAutoOn.stopWatching()
 print("network OK")

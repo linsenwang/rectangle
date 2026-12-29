@@ -111,37 +111,60 @@ return function(EdgeDock)
         }
     end
 
-    -- 获取鼠标所在的屏幕对象
+    -- 拔插屏幕时连 allScreens、id 和鼠标所在屏幕都可能暂时不可读。
+    local function read(fn, ...)
+        if not fn then return end
+        local ok, value = pcall(fn, ...)
+        if ok then return value end
+    end
+
+    local function bounds(screen)
+        local f = screen and read(screen.frame, screen)
+        if f and f.w > 0 and f.h > 0 then return f end
+    end
+
     function EdgeDock.getCurrentScreenObject()
-        return hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
+        return read(hs.mouse.getCurrentScreen) or read(hs.screen.mainScreen)
     end
 
-    -- 获取鼠标所在的屏幕
     function EdgeDock.getCurrentScreen()
-        return EdgeDock.getCurrentScreenObject():frame()
+        return bounds(EdgeDock.getCurrentScreenObject())
     end
 
-    -- 屏幕 frame 缓存：mouseMoved 是高频回调，里面不能调 hs.mouse.getCurrentScreen()/screen:frame()
-    -- （两者合计约 57 µs/事件，内部是 WindowServer 往返）
+    -- 鼠标事件只读缓存；显示器失联时不沿用旧坐标。
     function EdgeDock.refreshScreenCache()
         local list = {}
-        for _, s in ipairs(hs.screen.allScreens()) do
-            local f = s:frame()
-            if f then
-                list[#list + 1] = { id = s:id(), frame = f }
-            end
+        for _, s in ipairs(read(hs.screen.allScreens) or {}) do
+            local id = read(s.id, s)
+            local f = id and bounds(s)
+            if f then list[#list + 1] = {id=id, frame=f} end
         end
         EdgeDock.screenCache = list
+    end
+
+    function EdgeDock.cachedFrame(id)
+        for _, display in ipairs(EdgeDock.screenCache or {}) do
+            if display.id == id then return display.frame end
+        end
+    end
+
+    -- 小条的占用或颜色变化不影响选屏。单屏直接复用缓存，避免 getCurrentScreen 再次枚举。
+    function EdgeDock.barScreen()
+        local list, id = EdgeDock.screenCache, EdgeDock.currentBarScreenId
+        if list and #list == 1 then return list[1].frame, list[1].id end
+        local cached = id and EdgeDock.cachedFrame(id)
+        if cached then return cached, id end
+        if not list or #list == 0 then return end
+        local pos = read(hs.mouse.absolutePosition)
+        if pos then return EdgeDock.screenAtPoint(pos.x, pos.y) end
+        return list[1].frame, list[1].id
     end
 
     -- 按坐标取屏幕（纯内存计算）：返回 frame, 屏幕 id
     -- 坐标落在两块屏幕之间的空隙时取最近的一块
     function EdgeDock.screenAtPoint(x, y)
         local list = EdgeDock.screenCache
-        if not list or #list == 0 then
-            EdgeDock.refreshScreenCache()
-            list = EdgeDock.screenCache or {}
-        end
+        if not list or #list == 0 then return end
 
         for i = 1, #list do
             local f = list[i].frame
@@ -163,21 +186,34 @@ return function(EdgeDock)
         return best, bestId
     end
 
-    -- 根据 screenId 查找屏幕对象
-    function EdgeDock.getScreenById(screenId)
-        for _, s in ipairs(hs.screen.allScreens()) do
-            if s:id() == screenId then
-                return s
-            end
+    -- 读不到屏幕列表时不能贸然跨屏移动。已确认原屏拔出时才回退到鼠标所在屏幕。
+    function EdgeDock.getScreenById(screenId, cache)
+        local screens = cache and cache.screens or read(hs.screen.allScreens)
+        if not screens or #screens == 0 then return nil, true end
+        if cache then cache.screens = screens end
+        local incomplete
+        for _, s in ipairs(screens) do
+            local id = read(s.id, s)
+            if not id then incomplete = true
+            elseif id == screenId then return s end
         end
-        return nil
+        return nil, incomplete
     end
 
     -- 同时返回屏幕对象，重排时可直接匹配显示器边距，无需再按坐标遍历屏幕。
-    function EdgeDock.getSlotScreenFrame(slot)
-        local screen = slot and slot.screenId and EdgeDock.getScreenById(slot.screenId)
-            or EdgeDock.getCurrentScreenObject()
-        return screen:frame(), screen
+    function EdgeDock.getSlotScreenFrame(slot, cache)
+        local id = slot and slot.screenId
+        local screen, incomplete
+        if id then screen, incomplete = EdgeDock.getScreenById(id, cache) end
+        if incomplete then return end
+        if not screen then
+            screen = EdgeDock.getCurrentScreenObject()
+            id = screen and read(screen.id, screen)
+            if not id then return end
+        end
+        local frame = cache and cache[id] or bounds(screen)
+        if cache then cache[id] = frame end
+        return frame, screen
     end
 
     -- 计算小条高度（根据屏幕高度自动分配）
@@ -207,7 +243,7 @@ return function(EdgeDock)
     end
 
     -- 创建/刷新右侧遮罩条（2px宽，遮挡可能被推出的窗口边缘）
-    function EdgeDock.refreshMask()
+    function EdgeDock.refreshMask(screen)
         if EdgeDock.config.showMask == false then
             if EdgeDock.mask then
                 EdgeDock.mask:delete()
@@ -217,7 +253,8 @@ return function(EdgeDock)
         end
 
         local color = EdgeDock.getCurrentColors().mask
-        local screen = EdgeDock.getCurrentScreen()
+        screen = screen or EdgeDock.barScreen()
+        if not screen then return end
         local frame = {x = screen.x + screen.w - 2, y = screen.y, w = 2, h = screen.h}
         if EdgeDock.mask then
             EdgeDock.mask:frame(frame)
@@ -244,11 +281,11 @@ return function(EdgeDock)
     end
 
     -- 每个小条只创建一个矩形，外观或占用变化时仅更新它的颜色。
-    function EdgeDock.refreshBars()
+    function EdgeDock.refreshBars(screen, id)
         local colors = EdgeDock.getCurrentColors()
-        local current = EdgeDock.getCurrentScreenObject()
-        local screen = current:frame()
-        if #EdgeDock.bars == 0 then EdgeDock.currentBarScreenId = current:id() end
+        if not screen then screen, id = EdgeDock.barScreen() end
+        if not screen then return end
+        if id then EdgeDock.currentBarScreenId = id end
 
         for i = 1, EdgeDock.config.maxSlots do
             local x, y, w, h = EdgeDock.getSlotPosition(i, screen)

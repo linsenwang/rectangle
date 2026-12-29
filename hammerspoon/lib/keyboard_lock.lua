@@ -13,6 +13,8 @@
 local Feedback = require("feedback")
 local log = Feedback.logger("KeyboardLock")
 
+local previous = _G.KeyboardLock
+if previous and previous.stop then previous.stop() end
 local M = {}
 
 -- 用户配置来自全局配置 lib/config.lua 的 KeyboardLockConfig（没配就用默认值）
@@ -47,8 +49,9 @@ for _, m in ipairs(M.config.mods) do
 end
 
 -- 内部状态
-local isLocked = false
-local keyFlashShown = false      -- 按键提示（🔒）是否正在显示
+local lockSession               -- 每次加锁独立标记，旧计时器不能干扰下一次锁定
+local running = false
+local toggleHeld = false         -- 启停按键的按下已拦截，连发和松键也需成对处理
 local keyFlashTimer = nil        -- 按键提示的复位计时器
 local autoUnlockTimer = nil
 
@@ -76,22 +79,20 @@ end
 -- 锁定期间按到按键时闪出的提示（默认只有一个 🔒）
 -- 连续敲键时，上一条还在显示就不重建，避免「关掉再打开」造成的闪烁
 local function flashLockedKey()
-    if keyFlashShown then return end
-    keyFlashShown = true
+    if keyFlashTimer then return end
     flash(M.config.keyFlash, M.config.keyFlashTimeout)
+    local session = lockSession
     keyFlashTimer = hs.timer.doAfter(M.config.keyFlashTimeout, function()
-        keyFlashShown = false
-        keyFlashTimer = nil
+        if session == lockSession then keyFlashTimer = nil end
     end)
 end
 
--- 复位按键提示状态（锁定/解锁时调用，避免残留计时器）
+-- 解锁时取消仍在等待的按键提示。
 local function resetKeyFlash()
     if keyFlashTimer then
         keyFlashTimer:stop()
         keyFlashTimer = nil
     end
-    keyFlashShown = false
 end
 
 local function cancelAutoUnlock()
@@ -101,11 +102,12 @@ local function cancelAutoUnlock()
     end
 end
 
-local function startAutoUnlock()
+local function startAutoUnlock(session)
     cancelAutoUnlock()
     local seconds = M.config.autoUnlockAfter
     if seconds and seconds > 0 then
         autoUnlockTimer = hs.timer.doAfter(seconds, function()
+            if session ~= lockSession then return end
             autoUnlockTimer = nil
             M.unlock("timeout")
         end)
@@ -125,38 +127,28 @@ local function modsMatch(flags)
     return true
 end
 
--- 是否是启停键（长按连发要忽略，否则会反复开关）
-local function isToggleEvent(event)
-    if event:getType() ~= KEY_DOWN then return false end
-    if event:getKeyCode() ~= toggleKeyCode then return false end
-    if event:getProperty(AUTO_REPEAT) == 1 then return false end
-    return modsMatch(event:getFlags())
-end
-
 -- ============================================
 -- 公共接口
 -- ============================================
 
 function M.lock(source)
-    if isLocked then return end
-    isLocked = true
-
-    resetKeyFlash()
-    startAutoUnlock()
-
+    if lockSession or not running or not M.tap:isEnabled() then return end
     local hint = "键盘已锁定"
     local seconds = M.config.autoUnlockAfter
     if seconds and seconds > 0 then
         hint = hint .. " " .. durationText(seconds) .. "后自动解锁"
     end
     flash(Feedback.text("🔒", hint))
-
+    -- 提示或定时器初始化抛错时，事件回调会放行，不能留下未完成的锁定。
+    local session = {}
+    startAutoUnlock(session)
+    lockSession = session
     log("已锁定 source=" .. tostring(source))
 end
 
 function M.unlock(source)
-    if not isLocked then return end
-    isLocked = false
+    if not lockSession then return end
+    lockSession = nil
 
     cancelAutoUnlock()
     resetKeyFlash()
@@ -169,7 +161,7 @@ function M.unlock(source)
 end
 
 function M.toggle(source)
-    if isLocked then
+    if lockSession then
         M.unlock(source)
     else
         M.lock(source)
@@ -177,7 +169,7 @@ function M.toggle(source)
 end
 
 function M.isLocked()
-    return isLocked
+    return lockSession ~= nil
 end
 
 -- ============================================
@@ -190,29 +182,28 @@ if M.config.blockMediaKeys then
 end
 
 local function handleEvent(event)
-    if isLocked then
-        if isToggleEvent(event) then
-            M.unlock("hotkey")
-            return true
+    if not running then return false end
+    local kind = event:getType()
+    if kind == KEY_DOWN then
+        if event:getKeyCode() == toggleKeyCode then
+            if event:getProperty(AUTO_REPEAT) == 1 then
+                return toggleHeld or lockSession ~= nil
+            end
+            toggleHeld = false
+            if modsMatch(event:getFlags()) then
+                M.toggle("hotkey")
+                toggleHeld = true
+                return true
+            end
         end
-
-        -- 按到按键时闪一个 🔒，明确「键盘确实锁上了」：
-        -- 长按连发的重复事件不重复闪；音量/亮度等媒体键也闪
-        local etype = event:getType()
-        if (etype == KEY_DOWN and event:getProperty(AUTO_REPEAT) ~= 1) or etype == SYSTEM_DEFINED then
-            flashLockedKey()
-        end
-
-        -- 锁定期间一律吞掉，不让前台应用收到任何输入
+        if lockSession and event:getProperty(AUTO_REPEAT) ~= 1 then flashLockedKey() end
+    elseif kind == KEY_UP and toggleHeld and event:getKeyCode() == toggleKeyCode then
+        toggleHeld = false
         return true
+    elseif kind == SYSTEM_DEFINED and lockSession then
+        flashLockedKey()
     end
-
-    if isToggleEvent(event) then
-        M.lock("hotkey")
-        return true   -- 吞掉触发的这一下，避免同时漏给前台应用
-    end
-
-    return false      -- 未锁定时放行，不影响其他快捷键和正常输入
+    return lockSession ~= nil
 end
 
 M.tap = hs.eventtap.new(eventTypes, function(event)
@@ -225,6 +216,24 @@ M.tap = hs.eventtap.new(eventTypes, function(event)
     return swallow
 end)
 
+-- 重载或停止时先让排队事件失效。退出回调还需保留 CapsWriter 等模块的收尾工作。
+local previousShutdownCallback, shutdownInstalled
+local function shutdown()
+    M.stop()
+    if type(previousShutdownCallback) == "function" then previousShutdownCallback() end
+end
+
+function M.stop()
+    running, toggleHeld = false, false
+    M.unlock("shutdown")
+    pcall(M.tap.stop, M.tap)
+    -- 后续模块可能已接管回调并保留了 shutdown，此时不能拆链或在下次启动时重复安装。
+    if hs.shutdownCallback == shutdown then
+        hs.shutdownCallback = previousShutdownCallback
+        shutdownInstalled = false
+    end
+end
+
 function M.start()
     if not enabled then
         log("快捷键不可用（%q），键盘锁未启用",
@@ -232,12 +241,15 @@ function M.start()
         return false
     end
 
-    if M.tap:isEnabled() then
-        return true
-    end
-
-    local ok, started = pcall(function() return M.tap:start() end)
-    if ok and started then
+    if running and M.tap:isEnabled() then return true end
+    local ok, started = pcall(M.tap.start, M.tap)
+    if ok and started and M.tap:isEnabled() then
+        if not shutdownInstalled then
+            previousShutdownCallback = hs.shutdownCallback
+            hs.shutdownCallback = shutdown
+            shutdownInstalled = true
+        end
+        running = true
         log("监听已启动 快捷键 %s 媒体键=%s 自动解锁=%s",
             shortcut.label,
             tostring(M.config.blockMediaKeys),
@@ -247,22 +259,6 @@ function M.start()
 
     log("监听启动失败 " .. tostring(started))
     return false
-end
-
--- 重载配置 / 退出 Hammerspoon 之前主动收尾：
--- 锁定状态只存在内存里，重载后本来就会重置；这里再把事件监听显式停掉，
--- 让「用鼠标 Reload Config = 键盘立刻恢复」这条路万无一失
-local previousShutdownCallback = hs.shutdownCallback
-hs.shutdownCallback = function()
-    if isLocked then
-        M.unlock("shutdown")
-    end
-    if M.tap and M.tap:isEnabled() then
-        pcall(function() M.tap:stop() end)
-    end
-    if type(previousShutdownCallback) == "function" then
-        previousShutdownCallback()
-    end
 end
 
 -- 便于 IPC / AppleScript 调用：hs -c "KeyboardLock.unlock('cli')"

@@ -1,6 +1,8 @@
 -- 非空的触摸帧给出当前触点和本帧结束的触点。只用上一帧定位手指，不累加触点。
 local M = {}
 local staleAfter = 1
+-- 触点快照只读，绝大部分帧没有抬指。
+local noEnded = {}
 
 -- 系统有时会给移动中的同一根手指换 ID。优先匹配原 ID，其余按最近位置一一对应。
 local function nearest(available, p)
@@ -14,12 +16,17 @@ end
 
 -- 只有换 ID 才需要复制上一帧。先预留所有未变的 ID，避免被前面的新 ID 抢走。
 local function unmatched(previous, touches)
-    local available = {}
+    local available, seen = {}, {}
     for id,p in pairs(previous) do available[id] = p end
     for _,t in ipairs(touches) do
-        if t.identity then available[t.identity] = nil end
+        local id = t.identity
+        if id then
+            -- 先校验原 ID，避免同一个新 ID 在最近点匹配时被分配给两根手指。
+            if seen[id] then return {}, false end
+            seen[id], available[id] = true, nil
+        end
     end
-    return available
+    return available, true
 end
 
 function M.new()
@@ -28,24 +35,30 @@ function M.new()
 
     local function update(touches, now)
         if not touches or #touches == 0 then return nil end
-        local points, ended, available = {}, {}
+        local points, ended, available = {}, noEnded
         local device = touches[1].device
         local valid, count = not frame or frame.device == device, 0
         local previous = valid and frame and frame.points
-        for _,t in ipairs(touches) do
+        for i=1,#touches do
+            local t = touches[i]
             local p = t.normalizedPosition
             if t.type ~= "indirect" or t.resting or not t.identity or not p or t.device ~= device then
                 valid = false
             else
                 local id = t.identity
-                if previous and t.phase ~= "began" and (not previous[id] or points[id] or ended[id]) then
-                    available = available or unmatched(previous, touches)
+                if previous and t.phase ~= "began" and not previous[id] then
+                    if not available then
+                        local unique
+                        available, unique = unmatched(previous, touches)
+                        valid = valid and unique
+                    end
                     id = nearest(available, p) or id
                     available[id] = nil
                 end
                 if points[id] or ended[id] then valid = false end
                 if t.phase == "cancelled" or t.phase == "ended" or t.touching == false then
                     if t.phase == "cancelled" then valid = false end
+                    if ended == noEnded then ended = {} end
                     ended[id] = p
                 else
                     points[id] = p

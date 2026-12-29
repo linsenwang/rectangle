@@ -29,8 +29,10 @@ for i,b in ipairs({12,15,30,61,120,250,399,401,630,900}) do
 end
 local n=model.count("mouse","close")
 assert(n>=3 and n<10)
+comparisons=0
 for i=1,100 do model.recognize(path(400,0,0,0,399,0),30,"mouse",10+i) end
 assert(model.count("mouse","close")==n)
+assert(comparisons<=100*n, "同一笔识别和去重应共用一轮近邻比较")
 assert(storage.mouseclose[1].balance<0.04)
 assert(storage.mouseclose[n].balance>0.6)
 for _,points in ipairs({
@@ -112,6 +114,12 @@ assert(model.recognize(path(0,0,100,0,0,100,100,100),30,"mouse",75)=="z")
 assert(model.recognize(path(0,0,0,100,50,97,77,80,87,50,77,20,50,3,0,0),30,"mouse",76)=="d")
 assert(model.count("mouse","z")==1 and model.count("mouse","d")==1)
 assert(create({mouseclose={false,{path={}}}}).count("mouse","close")==0)
+local malformed=shapes.analyze(fold(0.1),30).features.close
+malformed.retried="false"
+assert(create({mouseclose={malformed}}).count("mouse","close")==0)
+malformed.retried=false
+malformed.path[1].x=0/0
+assert(create({mouseclose={malformed}}).count("mouse","close")==0)
 
 -- 鼠标和触控板可能都用右键并移动指针，根据两指触点分开记录。
 local session=require("gesture_session").new({drawings=true,drawButton=1,minSize=30},nil,
@@ -144,8 +152,18 @@ hs={settings={
 local training=require("gesture_training").new()
 assert(training.recognize(fold(0.15),30,"mouse")=="close")
 assert(callback and not next(saved))
+local scheduled=callback
+training.resetSession(true)
+assert(callback==scheduled and not next(saved),"事件回调中的暂停不能同步写偏好设置")
 training.resetSession()
 assert(not callback and next(saved))
+assert(training.recognize(fold(0.15),30,"trackpad")=="close")
+local nextBatch=callback
+scheduled()
+assert(callback==nextBatch and not saved["rectangle.gestures.v1.trackpad.close"],
+    "已入队的旧回调不能提前写入和停止新批次")
+nextBatch()
+assert(not callback and saved["rectangle.gestures.v1.trackpad.close"])
 training=require("gesture_training").new()
 assert(training.count("mouse","close")==1)
 training.clear()
@@ -200,6 +218,16 @@ assert(ok==false and err:find("clear failed",1,true))
 hs.settings.clear=clearSetting
 assert(training.clear("mouse","close") and not next(saved))
 
+-- 后台写入失败不能中断 BTT 轮询。保留待写样本，偏好设置恢复后可继续保存。
+local setSetting=hs.settings.set
+hs.settings.set=function() error("save failed") end
+assert(training.recognize(fold(0.15),30,"mouse")=="close")
+assert(pcall(callback) and not callback and not next(saved))
+assert(pcall(training.resetSession) and not next(saved))
+hs.settings.set=setSetting
+training.resetSession()
+assert(reload().count("mouse","close")==1)
+
 -- 覆盖多种不同斜率、折返位置，存满后仍然限制每个动作的空间。
 local full=create({})
 comparisons=0
@@ -212,6 +240,6 @@ for a=-15,15,5 do
 end
 assert(full.count("mouse","close")==50)
 assert(full.count("trackpad","close")==0)
--- 每笔最多比较 50 个近邻两轮，另有新样本与至多 49 个旧样本之间的库内比较。
+-- 每笔最多比较 50 个近邻一轮，另有新样本与至多 49 个旧样本之间的库内比较。
 -- 初次满额时允许完整计算 50×49/2 对；之后不能重复全量计算。
-assert(comparisons <= 245*150 + 1225)
+assert(comparisons <= 245*100 + 1225)

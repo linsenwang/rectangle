@@ -39,6 +39,7 @@ end
 function M.trail()
     local canvas, frame, lastFrame, timeout
     local path, coords
+    local generation = 0
     local function clear()
         if timeout then timeout:stop() timeout=nil end
         if canvas then canvas:delete() canvas=nil end
@@ -56,7 +57,12 @@ function M.trail()
             canvas:clickActivating(false)
             canvas:canvasMouseEvents(false, false, false, false)
             canvas:show()
-            timeout=hs.timer.doAfter(5, clear)
+            -- 停止定时器后，旧回调仍可能排队等候执行。
+            generation = generation+1
+            local current = generation
+            timeout=hs.timer.doAfter(5, function()
+                if timeout and generation==current then clear() end
+            end)
         end
         if path ~= points then path, coords = points, {} end
         for i=#coords+1,#points do

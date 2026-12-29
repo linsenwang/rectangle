@@ -43,7 +43,12 @@ end
 
 local a, b = window(1), window(2)
 local wins = {a, b}
-local watcher = {new = function() return {start=noop} end}
+local trackedBeforeStartup = window(80)
+local watcher = {
+    systemWillSleep=1, screensDidLock=2, systemDidWake=3, screensDidWake=4,
+    screensDidUnlock=5, sessionDidBecomeActive=6, sessionDidResignActive=7,
+    new = function(fn) return {start=noop, stop=noop, callback=fn} end,
+}
 local subs = {}
 hs = {
     geometry = {rect=rect}, application = {frontmostApplication=noop},
@@ -57,7 +62,8 @@ hs = {
     window = {
         allWindows = function() return wins end, focusedWindow = function() return a end,
         orderedWindows = function() return wins end,
-        filter = {new = function() return {subscribe = function(_, event, fn) subs[event] = fn end} end,
+        filter = {new = function() return {subscribe = function(_, event, fn) subs[event] = fn end,
+            getWindows = function() return {trackedBeforeStartup} end} end,
             windowCreated='created', windowMoved='moved', windowFocused='focused', windowDestroyed='destroyed'},
     },
     screen = {allScreens = function() return {screen} end, watcher = watcher},
@@ -112,8 +118,13 @@ require("app_exclusions")
 dofile("lib/mouse_snap.lua")
 dofile("lib/window_profile.lua")
 local p = WindowProfile
+-- 启动延迟期间锁屏，首次记录必须顺延到解锁后。
+p.caffeinateWatcher.callback(watcher.screensDidLock)
+advance(2.1)
+assert(not p.initialRecorded and not next(p.tags))
+p.caffeinateWatcher.callback(watcher.screensDidUnlock)
 advance(2)
-assert(p.recordTimer.delay == 60 and p.tags[1].type == 'left-half')
+assert(p.initialRecorded and p.recordTimer.delay == 60 and p.tags[1].type == 'left-half')
 p.suppressRecording(180)
 p.scheduleReapply(0.2)
 b.bounds = rect(60,70,424,444)
@@ -383,4 +394,364 @@ assert(p.apply(a, {type="maximized"}) and a.bounds.w == 2000)
 switched(editor)
 advance(0.5)
 assert(b.bounds.w == 600 and scans == beforeScans)
+
+-- 同批窗口复用屏幕区域，模拟 win:screen() 内部再次调用 win:frame()。
+AppExclusionsConfig.apps = {}
+AppExclusions.refresh()
+local frames, bounds, targets, screenScans, fullBounds = 0, 0, 0, 0, 0
+local layout = layoutFrameFor
+layoutFrameFor = function(...)
+    targets = targets + 1
+    return layout(...)
+end
+local rawBounds = screen.fullFrame
+screen.fullFrame = function()
+    fullBounds = fullBounds + 1
+    return rawBounds()
+end
+screen.frame = function()
+    bounds = bounds + 1
+    return rawBounds()
+end
+hs.screen.find = function() return screen end
+hs.screen.allScreens = function()
+    screenScans = screenScans + 1
+    return {screen}
+end
+local batch = {}
+for i = 1, 10 do
+    local w = window(10 + i)
+    w.frame = function(self) frames = frames + 1 return self.bounds end
+    w.screen = function(self) return hs.screen.find(self:frame()) end
+    batch[i] = w
+end
+hs.window.allWindows = function() return batch end
+assert(p.recordAll() == 10)
+assert(frames == 10 and bounds == 1 and screenScans == 1 and fullBounds == 1)
+for _, w in ipairs(batch) do w.bounds = rect(20,40,650,600) end
+frames, bounds, screenScans, fullBounds = 0, 0, 0, 0
+assert(p.reapplyAll() == 10)
+assert(frames == 10 and bounds == 1 and targets == 10 and screenScans == 1 and fullBounds == 1)
+advance(0.5)
+layoutFrameFor = layout
+
+-- 新一轮插拔已经开始时，上一轮的补写不能在系统搬动期间再次挪动窗口。
+local first = batch[1]
+first.bounds = rect(20,40,650,600)
+assert(p.apply(first, nil, true))
+first.bounds = rect(25,60,700,700)
+p.scheduleReapply(0.5)
+advance(0.25)
+assert(first.bounds.x == 25)
+advance(0.3)
+assert(first.bounds.x == 0 and first.bounds.w == 1000)
+advance(0.5)
+
+-- 多个停靠窗口共享同一轮屏幕列表，重排和收回预览也复用目标区域。
+EdgeDock = {slots = {}, config = {saveWindowSize=false}, cancelPointerTimers = noop}
+require("edge_dock_ui")(EdgeDock)
+require("edge_dock_windows")(EdgeDock)
+for _, i in ipairs({2, 5, 9}) do
+    EdgeDock.slots[i] = {win = window(30+i), winId = 30+i, screenId=1,
+        originalFrame = rect(0,0,1000,1200), currentSize = {w=1000, h=1200}}
+end
+screenScans, bounds = 0, 0
+p.recordAll({})
+assert(screenScans == 1 and bounds == 1)
+for _, slot in pairs(EdgeDock.slots) do
+    assert(slot.mode.type == "left-half")
+    p.snapshots[slot.winId] = nil
+end
+hs.window.allWindows = function() return {} end
+screenScans, bounds = 0, 0
+assert(p.reapplyAll() == 0 and screenScans == 1 and bounds == 1)
+for _, slot in pairs(EdgeDock.slots) do
+    assert(slot.win.bounds.x == 1999 and slot.win.bounds.y == 1199)
+    subs.destroyed(slot.win)
+end
+
+-- 接入真实的槽位隐藏逻辑。换屏时不能先按旧尺寸隐藏，再按新尺寸隐藏。
+local previewWin, writes, saves = window(45), 0, 0
+previewWin.bounds = rect(1300,25,700,650)
+previewWin.setFrame = function(self, target) writes = writes + 1 self.bounds = target end
+local slot = {win = previewWin, winId = 45, screenId = 1, isShowing = true, originalFrame = previewWin.bounds,
+    mode = {type="left-half", ratio=0.5}}
+EdgeDock.slots = {[1]=slot}
+EdgeDock.saveState = function() saves = saves + 1 return saves > 1 end
+assert(p.applyDocked(slot, 1) and writes == 1 and not slot.isShowing)
+assert(slot.currentSize.w == 1000 and slot.currentSize.h == 1200)
+assert(previewWin.bounds.x == 1999 and previewWin.bounds.w == 1000)
+assert(not p.applyDocked(slot, 1) and writes == 1, "重复换屏事件不重写同一个隐藏点")
+p.saveDockState()
+assert(p.dockStateDirty and saves == 1)
+p.saveDockState()
+p.saveDockState()
+assert(not p.dockStateDirty and saves == 2)
+slot.isShowing, slot.centeredPaused = true, true
+assert(not p.applyDocked(slot, 1) and writes == 1 and slot.isShowing)
+hs.screen.allScreens = function() return {} end
+hs.mouse.getCurrentScreen, hs.screen.mainScreen = noop, noop
+slot.centeredPaused = false
+assert(not p.applyDocked(slot, 1) and writes == 1 and slot.isShowing)
+hs.screen.allScreens = function() return {screen, other} end
+-- 停靠窗口关闭之后，不能把旧槽位属性直接应用到另一个 ID 的窗口。
+slot.win = window(46)
+assert(not p.applyDocked(slot, 1) and not p.tags[46])
+-- 关闭后仍能读到 ID 的旧对象不能参与重排；标题相似的新文档也不应被改绑。
+require("edge_dock_match")(EdgeDock)
+EdgeDock.bundleMap = {}
+slot.appName, slot.winTitle = "Reader", "文档"
+local stale = {id=previewWin.id, isStandard=function() return false end, frame=function() return rect(0,0,0,0) end}
+slot.win = stale
+local get = hs.window.get
+hs.window.get = function()
+    return {id=previewWin.id, application=function() return {name=function() return "Reader" end} end,
+        title=function() return "文档 2" end}
+end
+assert(not p.applyDocked(slot, 1) and slot.win==stale and writes==1)
+hs.window.get = get
+subs.destroyed(previewWin)
+EdgeDock = nil
+
+-- 中心点恰好位于拼接线，右屏优先。显式固定的小窗口不能被当成启动占位尺寸。
+local pinned = window(55)
+p.tags[55] = {type="free", pinned=true}
+local mode = p.captureDock(pinned, rect(1900,0,200,300))
+assert(p.snapshots[55].screen.x == 2000 and mode.pinned and not p.isImplausibleMode(mode))
+
+-- 固定自由要保留 986 / 2000 的实际宽度比例，取消固定后才重新识别成左半屏。
+Alert = {show=noop}
+local toggle = Shortcuts.get("free").handle.press
+local manual = window(60)
+hs.window.focusedWindow = function() return manual end
+hs.screen.find = function(f) return f.x >= 2000 and other or screen end
+manual.bounds = rect(0,0,986,1200)
+p.userChanged(manual)
+assert(p.tags[60].type == "left-half")
+toggle()
+assert(p.tags[60].pinned and p.tags[60].relW == 986/2000)
+manual.bounds = rect(2000,0,986,1200)
+assert(p.apply(manual, nil, true))
+assert(math.abs(manual.bounds.w - 788.8) < 0.01 and manual.bounds.h == 1000)
+advance(0.5)
+manual.bounds = rect(2000,0,788,1000)
+p.userChanged(manual)
+assert(p.tags[60].relW == 986/2000, "不能把跨屏取整误当作手动缩放")
+manual.bounds = rect(2001,0,788,1000)
+p.userChanged(manual)
+assert(p.tags[60].relX == 1/1600 and p.tags[60].relW == 986/2000)
+manual.bounds = rect(2001,0,789,1000)
+p.userChanged(manual)
+assert(p.tags[60].relW == 789/1600)
+manual.bounds = rect(2040,50,600,460)
+p.userChanged(manual)
+assert(p.tags[60].pinned and p.tags[60].relX == 40/1600 and p.tags[60].relW == 600/1600)
+manual.bounds = rect(0,0,986,1200)
+p.userChanged(manual)
+local known = p.tags[60]
+manual.bounds = nil
+toggle()
+assert(p.tags[60] == known, "读不到窗口时不能丢掉固定属性")
+manual.bounds = rect(0,0,986,1200)
+toggle()
+assert(p.tags[60].type == "left-half" and not p.tags[60].pinned)
+manual.bounds = rect(2000,0,986,1200)
+assert(p.apply(manual, nil, true) and manual.bounds.w == 800 and manual.bounds.h == 1000)
+advance(0.5)
+
+-- Lua 浮点误差可能让整数投影略偏小。模拟原生向下取整，往返和负原点都不丢像素。
+manual.setFrame = function(self, f)
+    self.bounds = rect(math.floor(f.x), math.floor(f.y), math.floor(f.w), math.floor(f.h))
+end
+manual.bounds = rect(33,73,1001,600)
+toggle()
+Shortcuts.get("otherScreen").handle.press()
+assert(manual.bounds.w == 800)
+Shortcuts.get("otherScreen").handle.press()
+assert(manual.bounds.w == 1001 and manual.bounds.x == 33 and manual.bounds.y == 73)
+manual.bounds.w = 1000
+p.userChanged(manual)
+assert(p.tags[60].relW == 0.5)
+local leftScreen = rect(-2000,0,2000,1200)
+local projection = {type="free", relX=1001/2000, relY=0, relW=0.2, relH=0.5}
+assert(layoutFrameFor(projection, leftScreen).x == -999)
+projection.relX = 0
+for width=400,1800 do
+    projection.relW = width/2000
+    assert(layoutFrameFor(projection, leftScreen).w == width)
+end
+
+-- 停靠中切换属性以恢复目标为准，不能把预览或屏幕外的几何固化到状态文件。
+local docked, saved = window(61), 0
+docked.bounds = rect(1999,1199,500,400)
+local original = {win=docked, winId=61, originalFrame=rect(0,0,986,1200)}
+EdgeDock = {slots={[7]=original}, saveState=function() saved=saved+1 return true end}
+hs.window.focusedWindow = function() return docked end
+toggle()
+assert(saved == 1 and original.mode == p.tags[61] and original.mode.pinned and original.mode.relW == 986/2000)
+toggle()
+assert(saved == 2 and original.mode.type == "left-half" and not original.mode.pinned)
+original.originalFrame = rect(-3000,0,986,1200)
+toggle()
+assert(saved == 2 and original.mode.type == "left-half")
+EdgeDock = nil
+
+-- 单个 AX 对象在全量记录、待记录队列和异步校验时失效，都不能拖垮其它窗口。
+local vanished, fresh = window(70), window(71)
+local function stale() error("窗口已经关闭") end
+vanished.frame = stale
+assert(p.recordAll({vanished, fresh}) == 1 and p.tags[71])
+fresh.bounds = rect(1000,0,1000,1200)
+p.touch(vanished)
+p.touch(fresh)
+advance(0.5)
+assert(p.tags[71].type == "right-half")
+fresh.bounds = rect(100,100,400,400)
+assert(p.apply(fresh, nil, true))
+fresh.frame = stale
+advance(0.5)
+vanished.id = stale
+p.touch(vanished)
+subs.destroyed(vanished)
+assert(not p.getMode(vanished))
+-- 销毁通知到达时 ID 也可能已不可读。清掉旧记录，不能把属性带给复用 ID 的新窗。
+local retired = window(73)
+p.userChanged(retired)
+retired.bounds = rect(100,100,400,400)
+assert(p.apply(retired, nil, true) and p.dirty[73])
+retired.id = stale
+subs.destroyed(retired)
+assert(not p.getMode(window(73)) and not p.snapshots[73] and not p.dirty[73] and not p.suppressUntil[73])
+assert(not p.flushTimer.at)
+-- 写入完成后应用进程退出，同步记录失败时应保留之前的可信属性。
+local exiting = window(74)
+exiting.application = stale
+p.tags[74] = {type="maximized"}
+p.userChanged(exiting)
+assert(p.tags[74].type == "maximized" and not p.snapshots[74])
+-- 窗口枚举失败后必须退出过渡状态，不让后续记录永久停摆。
+hs.window.allWindows = stale
+p.scheduleReapply(1.5)
+local afterWake = window(72)
+p.touch(afterWake)
+assert(not p.flushTimer.at, "切屏期间不轮询待处理队列")
+advance(1.6)
+assert(not p.pending and p.recordAll() == 0)
+advance(0.5)
+assert(p.tags[72].type == "left-half")
+
+-- 同一应用复用已销毁窗口的 ID 时，普通还原和撤销平铺都不能挪动新窗口。
+do
+    dofile("lib/window_tiling.lua")
+    local members = {}
+    local owner = {name=function() return "Code" end, pid=function() return 123 end,
+        allWindows=function() return members end}
+    local function owned(id, frame)
+        local win = window(id)
+        win.application, win.isVisible = function() return owner end, yes
+        win.title = function() return "文档" end
+        win.subrole = function() return "AXStandardWindow" end
+        win.bounds = frame
+        return win
+    end
+    hs.application.applicationForPID = function(pid) if pid == 123 then return owner end end
+    hs.window.allWindows = owner.allWindows
+    hs.window.focusedWindow = function() return members[1] end
+    hs.screen.mainScreen = function() return screen end
+    hs.screen.allScreens = function() return {screen} end
+    members[1] = owned(80, rect(202,141,632,531))
+    members[2] = owned(81, rect(732,50,652,408))
+    Shortcuts.get("left").handle.press()
+    Shortcuts.get("thirdLeft").handle.press()
+    assert(windowHistory[80] and cycleState[80] and thirdCycleState[80])
+    Shortcuts.get("tileApp").handle.press()
+    assert(members[2].bounds.x ~= 732)
+    -- filter 持有的不是聚焦查询所返回的对象，销毁时已读不到 ID。
+    trackedBeforeStartup.id = stale
+    subs.destroyed(trackedBeforeStartup)
+    assert(not windowHistory[80] and not cycleState[80] and not thirdCycleState[80])
+    local expected = rect(550,210,900,780)
+    members[1] = owned(80, expected)
+    Shortcuts.get("undo").handle.press()
+    Shortcuts.get("untile").handle.press()
+    assert(members[1].bounds == expected and members[2].bounds.x == 732)
+
+    -- 完整按键路径包括写入后的属性采集。各轮只扫描一遍屏幕，仍回读应用实际接受的尺寸。
+    members = {}
+    for i=1,12 do members[i] = owned(100+i, rect(100+i,90,710,450)) end
+    local nativeSet = members[1].setFrame
+    members[1].setFrame = function(self, target)
+        nativeSet(self,rect(target.x,target.y,target.w-1,target.h))
+    end
+    hs.screen.allScreens = function() screenScans=screenScans+1 return {screen} end
+    local function checkBatch(name)
+        bounds, screenScans, fullBounds = 0, 0, 0
+        Shortcuts.get(name).handle.press()
+        assert(screenScans==1 and bounds==1 and fullBounds==1)
+        for i, w in ipairs(members) do
+            local f = p.snapshots[100+i].frame
+            assert(f.w==w.bounds.w and f.x==w.bounds.x)
+        end
+    end
+    checkBatch("tileApp")
+    members[1].setFrame = nativeSet
+    advance(3)
+    checkBatch("tileApp")
+    checkBatch("untile")
+    for i,w in ipairs(members) do assert(w.bounds.x==100+i and w.bounds.w==710) end
+end
+
+-- 先唤醒后解锁时，原重排、回读、定时记录都必须等到解锁，不能采集锁屏临时几何。
+do
+    local win, created, count = window(90), window(91), 0
+    local event = p.caffeinateWatcher.callback
+    hs.window.allWindows = function() count = count + 1 return {win} end
+    p.userChanged(win)
+    win.bounds = rect(510,50,750,650)
+    assert(p.apply(win, nil, true))
+    p.touch(created)
+    event(watcher.screensDidLock)
+    win.bounds = rect(510,50,750,650)
+    advance(0.3)
+    assert(win.bounds.x == 510, "锁屏时不能执行旧的 200ms 回读")
+    event(watcher.sessionDidResignActive)
+    event(watcher.systemWillSleep)
+    event(watcher.systemDidWake)
+    event(watcher.screensDidWake)
+    event(watcher.sessionDidBecomeActive)
+    p.screenWatcher.callback()
+    p.touch(win)
+    p.userChanged(win)
+    assert(p.recordAll({win}) == 0 and p.reapplyAll() == 0)
+    advance(60)
+    assert(count == 0 and win.bounds.x == 510 and p.tags[90].type == "left-half")
+    assert(p.dirty[91] and not p.tags[91] and not p.flushTimer.at)
+    event(watcher.screensDidUnlock)
+    advance(1.6)
+    assert(count == 1 and win.bounds.x == 0 and p.tags[91].type == "left-half")
+
+    -- 只有系统休眠也要停掉重排。未启用 Edge Dock 时普通窗口仍然需要在唤醒后重排。
+    win.bounds = rect(510,50,750,650)
+    p.scheduleReapply(0.5)
+    event(watcher.systemWillSleep)
+    advance(2)
+    assert(count == 1 and win.bounds.x == 510 and not p.pending and not p.reapplyTimer.at)
+    event(watcher.systemDidWake)
+    advance(1.6)
+    assert(count == 2 and win.bounds.x == 0)
+
+    -- 切回用户会话时若前台应用暂停重排，待记录的新窗也不能卡在队列里。
+    AppExclusionsConfig.apps = {Remote={reflow=true}}
+    AppExclusions.refresh()
+    local pending = window(92)
+    p.touch(pending)
+    event(watcher.sessionDidResignActive)
+    p.screenWatcher.callback()
+    switched(remote)
+    advance(1.5)
+    assert(count == 2 and p.dirty[92] and not p.tags[92])
+    event(watcher.sessionDidBecomeActive)
+    advance(0.5)
+    assert(not p.pending and p.tags[92].type == "left-half" and count == 2)
+end
 print("window_profile OK")

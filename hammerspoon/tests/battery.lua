@@ -248,3 +248,246 @@ assert(menu.tip:find("充电中（按电流判断）"))
 ac = false
 timer()
 assert(not timer and menu.tip:find("电池供电") and count == writes)
+
+-- 用真实 AutoPolicy 联动夜览与电池，主动控制异步回调顺序。命令和设置均只在内存中模拟。
+local clock = now
+local realTime = os.time
+os.time = function() return clock end
+local requests, probes, commands = {}, {}, {}
+local menusAfterDelete, lidReads, promptTimer = 0, 0
+local source, percent = "AC Power", 80
+local smart = {ExternalConnected=true, AppleRawCurrentCapacity=3940, AppleRawMaxCapacity=5000}
+local external = {name=function() return "External" end}
+local displays = {external}
+local function mockTimer(interval, fn)
+    local t = {fire=fn, start=chain, stop=function(self) self.stopped=true end}
+    if interval == 1 then probes[#probes+1] = t end
+    if interval == 0.1 then promptTimer = t end
+    return t
+end
+local function watcher(fn) return mockTimer(0, fn) end
+hs.timer = {doAfter=mockTimer, doEvery=mockTimer, delayed={new=mockTimer},
+    secondsSinceEpoch=function() return clock end}
+hs.caffeinate = {watcher={new=watcher, systemWillSleep=1, systemDidWake=2}}
+hs.screen = {allScreens=function() return displays end, watcher={new=watcher}}
+hs.battery.watcher = {new=watcher}
+hs.battery._appleSmartBattery = function() return smart end
+hs.battery.powerSource = function() return source end
+hs.battery.percentage = function() return percent end
+hs.fs.attributes = function() return {uid=501, modification=1} end
+hs.menubar.new = function()
+    local function set(self)
+        if self.deleted then menusAfterDelete = menusAfterDelete + 1 end
+        return self
+    end
+    return {setMenu=set, setTooltip=set, setTitle=set, setIcon=set,
+        delete=function(self) self.deleted=true end}
+end
+persisted = {low=79, high=80, dock={low=70,high=75}}
+AutoPolicy = nil
+dofile("lib/auto_policy.lua")
+AutoPolicy.async.run = function(path, args, cb)
+    local key
+    if path == "/usr/sbin/ioreg" then
+        key, lidReads = "lid", lidReads + 1
+    elseif path == "/example/bin/nightshift" then
+        key = args[1] == "status" and "night" or "unexpectedNightWrite"
+    elseif path == "/usr/bin/sudo" then
+        assert(args[1] == "-n")
+        key = "write"
+        commands[#commands+1] = table.concat(args, " ", 3)
+    else
+        assert(path:match("local%.hammerspoon%.charge%-limit$") and args[1] == "status")
+        key = "status"
+    end
+    assert(not requests[key], "重复任务 " .. key)
+    requests[key] = cb
+end
+local function done(key, result, code)
+    local cb = assert(requests[key], key)
+    requests[key] = nil
+    cb(code or 0, result or "", "")
+end
+local function confirm(command, result)
+    assert(commands[#commands] == command and requests.write, command)
+    done("write", result)
+end
+local yes, no = '"AppleClamshellState" = Yes', '"AppleClamshellState" = No'
+local dock, normal, full = "70 75 2 25.0 -10", "79 80 2 25.0 -10", "99 100 2 25.0 -10"
+m = dofile("lib/battery_control.lua")
+dofile("lib/night_shift.lua")
+local bp, np = m.policy, NightShift.policy
+local function readCurrent(status, lid)
+    clock = clock + 2
+    bp:refresh()
+    done("status", status)
+    if requests.lid then done("lid", lid, lid and 0 or -1) end
+end
+local function sleep() bp.wakeWatcher.fire(hs.caffeinate.watcher.systemWillSleep) end
+local function wake() bp.wakeWatcher.fire(hs.caffeinate.watcher.systemDidWake) end
+
+-- 两项策略共用一个合盖查询。连续两次切屏令补查也失效，不能把未知当开盖。
+done("status", dock)
+done("night", "on")
+assert(lidReads == 1)
+for _ = 1, 2 do
+    bp.screenWatcher.fire()
+    np.screenWatcher.fire()
+    done("lid", yes)
+end
+assert(lidReads == 2 and #commands == 0)
+bp.changeTimer.fire()
+np.changeTimer.fire()
+done("status", dock)
+done("night", "on")
+done("lid", '"AppleClamshellState" = Unknown')
+assert(m.status().high == 75 and #commands == 0 and not next(requests))
+np:stop()
+displays = {}
+readCurrent(dock)
+displays = {external}
+readCurrent(dock)
+assert(#commands == 0 and m.status().docked == nil)
+
+-- 睡眠期间结束的合盖查询、唤醒等待中或等待结束后才返回的固件读数都必须作废。
+bp:refresh()
+done("status", dock)
+sleep()
+done("lid", yes)
+wake()
+bp.wakeTimer.fire()
+sleep()
+wake()
+done("status", normal)
+assert(not next(requests))
+bp.wakeTimer.fire()
+sleep()
+wake()
+bp.wakeTimer.fire()
+done("status", normal)
+assert(not next(requests) and bp.pendingReason)
+bp.changeTimer.fire()
+done("status", dock)
+done("lid", yes)
+assert(#commands == 0 and m.status().docked)
+
+-- 高温遇到未知合盖状态，先保留较低的 75% 上限。新一轮触发仍可收紧到 65%。
+clock = clock + 2
+action("高温限充")
+done("status", "70 75 2 39.0 -10")
+done("lid", "", -1)
+assert(persisted.hold == 75 and #commands == 0)
+readCurrent("70 75 2 35.0 -10")
+assert(not persisted.hold)
+smart.AppleRawCurrentCapacity = 3250
+readCurrent("70 75 2 39.0 -10")
+local hot = "64 65 2 39.0 -10"
+confirm("set 64 65", hot)
+assert(persisted.hold == 65)
+smart, source, percent = nil, nil, nil
+readCurrent(hot)
+assert(persisted.hold == 65 and #commands == 1 and m.items()[1].title:find("供电状态未知"))
+source, percent = "AC Power", 80
+readCurrent("64 65 2 35.0 -10", yes)
+confirm("set 70 75", dock)
+assert(not persisted.hold)
+
+-- 临时充满独立于合盖；供电未知时不当作拔电，定时到期或明确拔电时仍结束。
+for _, ending in ipairs({"到期", "拔电"}) do
+    clock = clock + 2
+    action("临时充到")
+    done("status", normal)
+    done("lid", "", -1)
+    confirm("set 99 100", full)
+    local untilTime = assert(persisted.untilTime)
+    source = nil
+    readCurrent(full)
+    assert(not requests.write and persisted.untilTime == untilTime)
+    if ending == "到期" then
+        clock, source = untilTime + 1, "AC Power"
+    else
+        source = "Battery Power"
+    end
+    readCurrent(full)
+    confirm("set 79 80", normal)
+    assert(not persisted.untilTime)
+    source = "AC Power"
+end
+
+-- 每日充满不依赖合盖。屏幕未知时修改常规区间只记录选择，恢复后再按实际模式应用。
+promptValue = os.date("%H:%M", clock - 600) .. "-" .. os.date("%H:%M", clock + 600)
+action("每日充满")
+promptTimer.fire()
+done("status", normal)
+done("lid", "", -1)
+confirm("set 99 100", full)
+clock = clock + 1200
+readCurrent(full)
+confirm("set 79 80", normal)
+local dockPreference = persisted.dock
+persisted.dock = {low=99, high=100}
+readCurrent(full)
+assert(not requests.write, "已设合盖 99–100%，不能只因另有定时计划就回写常规限充")
+persisted.dock = dockPreference
+action("取消每日")
+done("status", normal)
+done("lid", "", -1)
+assert(not requests.write and not persisted.schedule)
+action("常规限充  ")[2].fn()
+done("status", normal)
+done("lid", "", -1)
+assert(not requests.write and persisted.low == 75)
+readCurrent(normal, no)
+local chosen = "75 80 2 25.0 -10"
+confirm("set 75 80", chosen)
+action("常规限充  ")[1].fn()
+done("status", chosen)
+confirm("set 79 80", normal)
+
+-- 采样停止后迟到回调不再启动采样。已发出的手动写入确认成功时保留设置。
+action("取消合盖")
+done("status", normal)
+local active = probes[#probes]
+active.fire()
+sleep()
+assert(active.stopped)
+done("status", normal)
+active.fire()
+assert(not next(requests))
+wake()
+bp.wakeTimer.fire()
+done("status", normal)
+local observed = #probes
+action("常规限充  ")[2].fn()
+done("status", normal)
+sleep()
+confirm("set 75 80", chosen)
+assert(persisted.low == 75 and #probes == observed)
+wake()
+bp.wakeTimer.fire()
+done("status", chosen)
+action("常规限充  ")[4].fn()
+done("status", chosen)
+bp:stop()
+confirm("set 80 90", "80 90 2 25.0 -10")
+assert(persisted.high == 90 and #probes == observed)
+
+-- 停止后读写失败均不更新已删除的菜单。旧会话的读取不能触发新会话的写入。
+bp:start()
+bp:refresh()
+bp:stop()
+done("status", "", 1)
+bp:start()
+bp:refresh()
+done("status", chosen)
+bp:stop()
+done("write", "", 1)
+bp:start()
+bp:refresh()
+bp:stop()
+bp:start()
+done("status", chosen)
+assert(not next(requests) and menusAfterDelete == 0 and #probes == observed)
+readCurrent("80 90 2 25.0 -10")
+assert(m.status().high == 90)
+os.time = realTime

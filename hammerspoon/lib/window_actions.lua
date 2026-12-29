@@ -1,451 +1,11 @@
 -- ============================================
 -- 窗口操作与布局计算
--- 左/右/上/下半屏、最大化、居中、还原、四角、六分之一、三分之一等
+-- 分屏、缩放、还原、跨屏移动和窗口交换
 -- ============================================
 
 local Feedback = require("feedback")
 local log = Feedback.logger("WindowActions")
 
--- ============================================
--- 左右半屏循环
--- ============================================
-
--- 布局检测、还原记录和循环判断共用一次窗口读取。
-local function halfScreenGeometry(win)
-    local max, screen = getWinScreen(win)
-    if not max then return end
-    local frame = win:frame()
-    if not frame then return end
-    if not detectLayoutModeForFrame(frame, max, win, screen) then
-        saveWindowState(win, frame)
-    end
-    local area, m = getUsableArea(max, win, screen)
-    return frame, max, area, m
-end
-
--- 左半屏循环：只有已经在左半屏位置时才循环
-Shortcuts.bind("left", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame, max, area, m = halfScreenGeometry(win)
-    if not frame then return end
-    local id = win:id()
-    
-    -- 检查是否已经在左侧且宽度是半屏系列（0.5, 2/3, 5/6）
-    local isLeftSide = approx(frame.x, max.x, 5) or approx(frame.x, area.x, 10)
-    local isHalfWidth = approx(frame.w, area.w * 0.5, 50) or 
-                        approx(frame.w, area.w * 2/3, 50) or
-                        approx(frame.w, area.w * 5/6, 50)
-    
-    if isLeftSide and isHalfWidth then
-        -- 已经在左半屏，启用循环：1/2 -> 2/3 -> 5/6
-        local state = cycleState[id] or 0
-        state = state + 1
-        if state > 3 then state = 1 end
-        cycleState[id] = state
-        local widths = {0.5, 2/3, 5/6}
-        -- 计算可用宽度：屏幕宽 - 左距 - 中间距 - 右距
-        local usableW = max.w - m.left - m.inner - m.right
-        local width = usableW * widths[state]
-        setWinFrame(win, hs.geometry.rect(max.x + m.left, area.y, width, area.h))
-    else
-        -- 不在左半屏，先设为 1/2，重置循环
-        cycleState[id] = 1
-        local usableW = max.w - m.left - m.inner - m.right
-        local width = usableW * 0.5
-        setWinFrame(win, hs.geometry.rect(max.x + m.left, area.y, width, area.h))
-    end
-end)
-
--- 右半屏循环：只有已经在右半屏位置时才循环
-Shortcuts.bind("right", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame, max, area, m = halfScreenGeometry(win)
-    if not frame then return end
-    local id = win:id()
-    
-    -- 计算可用宽度
-    local usableW = max.w - m.left - m.inner - m.right
-    local rightEdge = max.x + max.w - m.right
-    -- 右半屏三个档位的 x 坐标位置
-    local rightXPositions = {
-        rightEdge - usableW * 0.5,   -- 第一档
-        rightEdge - usableW * 2/3,   -- 第二档
-        rightEdge - usableW * 5/6,   -- 第三档
-    }
-    
-    -- 检查是否已经在右侧（x 坐标匹配任意一档）且宽度是半屏系列
-    local isRightSide = approx(frame.x, rightXPositions[1], 30) or
-                        approx(frame.x, rightXPositions[2], 30) or
-                        approx(frame.x, rightXPositions[3], 30)
-    local isHalfWidth = approx(frame.w, usableW * 0.5, 50) or 
-                        approx(frame.w, usableW * 2/3, 50) or
-                        approx(frame.w, usableW * 5/6, 50)
-    
-    if isRightSide and isHalfWidth then
-        -- 已经在右半屏，启用循环：1/2 -> 2/3 -> 5/6
-        local state = cycleState[id] or 0
-        state = state + 1
-        if state > 3 then state = 1 end
-        cycleState[id] = state
-        local widths = {0.5, 2/3, 5/6}
-        -- 计算可用宽度：屏幕宽 - 左距 - 中间距 - 右距
-        local usableW = max.w - m.left - m.inner - m.right
-        local width = usableW * widths[state]
-        -- 右边缘对齐：从屏幕右边缘减去 m.right 往左延伸
-        local rightEdge = max.x + max.w - m.right
-        local x = rightEdge - width
-        setWinFrame(win, hs.geometry.rect(x, area.y, width, area.h))
-    else
-        -- 不在右半屏，先设为右 1/2，与左窗口对称
-        cycleState[id] = 1
-        local usableW = max.w - m.left - m.inner - m.right
-        local width = usableW * 0.5
-        local rightEdge = max.x + max.w - m.right
-        local x = rightEdge - width
-        setWinFrame(win, hs.geometry.rect(x, area.y, width, area.h))
-    end
-end)
-
--- ============================================
--- 上下半屏、最大化、居中、还原
--- ============================================
-
--- 上半屏
-Shortcuts.bind("top", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area = getUsableArea(max, win, screen)
-    setWinFrame(win, hs.geometry.rect(area.x, area.y, area.w, area.h * 0.5))
-end)
-
--- 下半屏（已禁用）
--- hs.hotkey.bind(mash, "down", function()
---     local win = hs.window.focusedWindow()
---     if not win then return end
---     saveWindowState(win)
---     local max = getWinScreen(win)
---     local area = getUsableArea(max)
---     setWinFrame(win, hs.geometry.rect(area.x, area.y + area.h * 0.5, area.w, area.h * 0.5))
--- end)
-
--- 最大化（应用边距）
-Shortcuts.bind("maximize", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area = getUsableArea(max, win, screen)
-    setWinFrame(win, hs.geometry.rect(area.x, area.y, area.w, area.h))
-end)
-
--- 居中（手动计算，无动画，考虑边距）
-Shortcuts.bind("center", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    
-    local max, screen = getWinScreen(win)
-    local area = getUsableArea(max, win, screen)
-    
-    -- 在可用区域内居中
-    local newX = area.x + (area.w - frame.w) / 2
-    local newY = area.y + (area.h - frame.h) / 2
-    
-    setWinFrame(win, hs.geometry.rect(newX, newY, frame.w, frame.h))
-end)
-
--- 还原（Backspace/Delete 键）
-Shortcuts.bind("undo", function()
-    restoreWindow(hs.window.focusedWindow())
-end)
-
--- 几乎最大化（Almost Maximize）- Ctrl+Opt+L
-Shortcuts.bind("large", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local gap = 10  -- 几乎最大化的额外边距
-    local area, m = getUsableArea(max, win, screen)
-    setWinFrame(win, hs.geometry.rect(
-        max.x + m.left + gap, area.y + gap,
-        max.w - m.left - m.right - gap * 2, area.h - gap * 2
-    ))
-end)
-
--- 最大化高度
-Shortcuts.bind("height", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area = getUsableArea(max, win, screen)
-    setWinFrame(win, hs.geometry.rect(frame.x, area.y, frame.w, area.h))
-end)
-
--- ============================================
--- 四角和六分之一
--- ============================================
-
--- 左上
-Shortcuts.bind("topLeft", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    local w = (area.w - m.inner) / 2
-    local h = area.h / 2
-    setWinFrame(win, hs.geometry.rect(area.x, area.y, w, h))
-end)
-
--- 右上
-Shortcuts.bind("topRight", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    local w = (area.w - m.inner) / 2
-    local h = area.h / 2
-    local x = area.x + (area.w + m.inner) / 2
-    setWinFrame(win, hs.geometry.rect(x, area.y, w, h))
-end)
-
--- 左下
-Shortcuts.bind("bottomLeft", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    local w = (area.w - m.inner) / 2
-    local h = area.h / 2
-    local y = area.y + area.h / 2
-    setWinFrame(win, hs.geometry.rect(area.x, y, w, h))
-end)
-
--- 右下
-Shortcuts.bind("bottomRight", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    saveWindowState(win)
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    local w = (area.w - m.inner) / 2
-    local h = area.h / 2
-    local x = area.x + (area.w + m.inner) / 2
-    local y = area.y + area.h / 2
-    setWinFrame(win, hs.geometry.rect(x, y, w, h))
-end)
-
--- ============================================
--- 三分之一循环
--- ============================================
-
--- 三分之一循环状态
-thirdCycleState = {}
-
--- 左 1/3 循环：只有在左侧1/3位置时才循环位置（左→中→右）
-Shortcuts.bind("thirdLeft", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    
-    local id = win:id()
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    
-    -- 计算三分之一屏的宽度（扣除中间边距后）
-    local thirdW = (area.w - m.inner * 2) / 3
-    
-    -- 检查是否在左侧（x ≈ 屏幕左边缘）且宽度 ≈ 1/3
-    local isLeftSide = approx(frame.x, area.x, 10)
-    local isThirdWidth = approx(frame.w, thirdW, 30)
-    
-    if isLeftSide and isThirdWidth then
-        -- 已经在左侧 1/3，循环位置：左(1) -> 中(2) -> 右(3) -> 左(1)
-        local state = thirdCycleState[id] or 0
-        state = state + 1
-        if state > 3 then state = 1 end
-        thirdCycleState[id] = state
-        
-        -- 计算三个位置的x坐标（含中间边距）
-        local xPositions = {
-            area.x,
-            area.x + thirdW + m.inner,
-            area.x + (thirdW + m.inner) * 2
-        }
-        local x = xPositions[state]
-        setWinFrame(win, hs.geometry.rect(x, area.y, thirdW, area.h))
-    else
-        -- 不在左侧 1/3，设为左 1/3，重置循环
-        thirdCycleState[id] = 1
-        setWinFrame(win, hs.geometry.rect(area.x, area.y, thirdW, area.h))
-    end
-end)
-
--- 右 1/3 循环：只有在右侧1/3位置时才反向循环（右→中→左）
-Shortcuts.bind("thirdRight", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    
-    local id = win:id()
-    local max, screen = getWinScreen(win)
-    local area, m = getUsableArea(max, win, screen)
-    
-    -- 计算三分之一屏的宽度（扣除中间边距后）
-    local thirdW = (area.w - m.inner * 2) / 3
-    
-    -- 检查是否在右侧（x + w ≈ 屏幕右边缘）且宽度 ≈ 1/3
-    local rightEdge = area.x + area.w
-    local isRightSide = approx(frame.x + frame.w, rightEdge, 10)
-    local isThirdWidth = approx(frame.w, thirdW, 30)
-    
-    if isRightSide and isThirdWidth then
-        -- 已经在右侧 1/3，反向循环：右(3) -> 中(2) -> 左(1) -> 右(3)
-        local state = thirdCycleState[id] or 4  -- 4表示未初始化
-        state = state - 1
-        if state < 1 then state = 3 end
-        thirdCycleState[id] = state
-        
-        -- 计算三个位置的x坐标（含中间边距）
-        local xPositions = {
-            area.x,
-            area.x + thirdW + m.inner,
-            area.x + (thirdW + m.inner) * 2
-        }
-        local x = xPositions[state]
-        setWinFrame(win, hs.geometry.rect(x, area.y, thirdW, area.h))
-    else
-        -- 不在右侧 1/3，设为右 1/3，设置状态为右(3)
-        thirdCycleState[id] = 3
-        local x = area.x + (thirdW + m.inner) * 2
-        setWinFrame(win, hs.geometry.rect(x, area.y, thirdW, area.h))
-    end
-end)
-
--- ============================================
--- 调整窗口大小
--- ============================================
-
-local resizeStep = ResizeConfig.step
-local minWidth = ResizeConfig.minWidth
-
--- 智能调整窗口宽度：
--- - 居中窗口：左右对称伸缩，总步长仍为 resizeStep
--- - 贴右边缘：向左伸缩，保持右边缘对齐
--- - 其他（默认/左边缘）：向右伸缩，保持左边缘对齐
-local function resizeWidth(win, delta)
-    local frame = win:frame()
-    local max, screen = getWinScreen(win)
-    local area = getUsableArea(max, win, screen)
-
-    local centerX = area.x + (area.w - frame.w) / 2
-    local isCentered = approx(frame.x, centerX, 20)
-    local isRightEdge = approx(frame.x + frame.w, area.x + area.w, 20) or
-                        approx(frame.x + frame.w, max.x + max.w, 20)
-
-    local newW
-    if delta > 0 then
-        newW = math.min(frame.w + delta, area.w)
-    else
-        newW = math.max(frame.w + delta, minWidth)
-    end
-    local actualDelta = newW - frame.w
-
-    local newX
-    if isCentered then
-        newX = frame.x - actualDelta / 2
-    elseif isRightEdge then
-        newX = frame.x - actualDelta
-    else
-        newX = frame.x
-    end
-
-    -- 确保不超出可用区域
-    newX = math.max(area.x, math.min(newX, area.x + area.w - newW))
-
-    setWinFrame(win, hs.geometry.rect(newX, frame.y, newW, frame.h))
-end
-
-Shortcuts.bind("wider", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    resizeWidth(win, resizeStep)
-end)
-
-Shortcuts.bind("narrower", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    resizeWidth(win, -resizeStep)
-end)
-
--- ============================================
--- 显示器切换
--- ============================================
-
--- 跨屏移动后，按布局属性在新屏幕上重排（避免沿用上一个屏幕的比例）
-local function moveToAdjacentScreen(win, east)
-    local mode = WindowProfile.getMode(win)
-    if east then
-        win:moveOneScreenEast()
-    else
-        win:moveOneScreenWest()
-    end
-    AutoPolicy.async.after(0.15, function()
-        pcall(function()
-            if WindowProfile.getMode(win) ~= mode then return end
-            WindowProfile.apply(win, mode)
-        end)
-    end)
-end
-
-Shortcuts.bind("east", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    moveToAdjacentScreen(win, true)
-end)
-
-Shortcuts.bind("west", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    moveToAdjacentScreen(win, false)
-end)
-
--- ============================================
--- 窗口贴边（保持高度和宽度不变，贴到屏幕边缘）
--- ============================================
-
--- 靠在最左（左边贴边，无边距）
-Shortcuts.bind("edgeLeft", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    
-    local max = getWinScreen(win)
-    
-    -- 移到最左边，保持高度和宽度不变
-    setWinFrame(win, hs.geometry.rect(max.x, frame.y, frame.w, frame.h))
-end)
-
--- 靠在最右（右边贴边，无边距）
-Shortcuts.bind("edgeRight", function()
-    local win = hs.window.focusedWindow()
-    if not win then return end
-    local frame = saveWindowState(win)
-    
-    local max = getWinScreen(win)
-    
-    -- 移到最右边，保持高度和宽度不变
-    local newX = max.x + max.w - frame.w
-    setWinFrame(win, hs.geometry.rect(newX, frame.y, frame.w, frame.h))
-end)
 -- ============================================
 -- 窗口布局模式检测与应用（跨显示器移动时保持比例）
 -- ============================================
@@ -470,15 +30,9 @@ local function widthModeFor(frame, area, m)
     return nil
 end
 
--- 判断一组几何形状属于哪种布局模式（窗口可能不在屏幕上，比如 Edge Dock 槽位窗口）
--- @param frame 窗口 frame
--- @param max 屏幕 frame
--- @param win 窗口（用于取应用 / 显示器边距）
--- @param targetScreen 可选，按目标屏幕计算边距
-function detectLayoutModeForFrame(frame, max, win, targetScreen)
-    if not frame or not max then return nil end
-    local area, m = getUsableArea(max, win, targetScreen)
-
+-- 布局判断与计算共用本次操作的可用区域，不必再查一次窗口 ID 和边距。
+local function modeForArea(frame, max, area, m)
+    if area.w < 1 or area.h < 1 then return nil end
     -- 1. 最大化（应用边距）
     if approx(frame.x, area.x, 10) and approx(frame.y, area.y, 10) and
        approx(frame.w, area.w, 10) and approx(frame.h, area.h, 10) then
@@ -571,68 +125,70 @@ function detectLayoutModeForFrame(frame, max, win, targetScreen)
     return nil
 end
 
--- 检测窗口当前的布局模式
-function detectLayoutMode(win)
-    local screen = win:screen()
-    if not screen then return nil end
-    return detectLayoutModeForFrame(win:frame(), screen:frame(), win, screen)
+-- 指定目标屏幕时按它的边距计算，窗口本身可以在屏幕外（如 Edge Dock 槽位）。
+function detectLayoutModeForFrame(frame, max, win, targetScreen)
+    if not frame or not max then return nil end
+    return modeForArea(frame, max, getUsableArea(max, win, targetScreen))
 end
 
--- 计算某种布局模式在指定屏幕上的 frame（只计算不移动窗口，Edge Dock 槽位窗口也用它）
--- @param max 屏幕 frame
--- @param win 窗口（用于取应用 / 显示器边距）
--- @param targetScreen 可选，按目标屏幕计算边距
-function layoutFrameFor(mode, max, win, targetScreen)
-    if not mode or not max then return nil end
-    local area, m = getUsableArea(max, win, targetScreen)
+-- 检测窗口当前的布局模式
+function detectLayoutMode(win)
+    local frame = win and win:frame()
+    if not frame then return end
+    local max, screen = getWinScreen(win, frame)
+    return detectLayoutModeForFrame(frame, max, win, screen)
+end
 
+-- 例如 1001 / 2000 * 2000 略小于 1001。只修正浮点误差，保留真正的小数尺寸。
+local function exactPixel(value)
+    local nearest = math.floor(value + 0.5)
+    return math.abs(value - nearest) < 1e-7 and nearest or value
+end
+
+-- hs.window 会把起点和尺寸分别向下取整。先取共享边界，再相减，避免余数变成额外间隙。
+local function boundedRect(x, y, right, bottom)
+    x, y = math.floor(exactPixel(x)), math.floor(exactPixel(y))
+    local w, h = math.floor(exactPixel(right))-x, math.floor(exactPixel(bottom))-y
+    if w > 0 and h > 0 then return hs.geometry.rect(x, y, w, h) end
+end
+
+local function frameForArea(mode, max, area, m)
+    if mode.type ~= "free" and (area.w < 1 or area.h < 1) then return nil end
+    local right, bottom = area.x + area.w, area.y + area.h
     if mode.type == "maximized" then
         return hs.geometry.rect(area.x, area.y, area.w, area.h)
-    elseif mode.type == "left-half" then
-        local usableW = max.w - m.left - m.right - m.inner
-        local w = usableW * mode.ratio
-        return hs.geometry.rect(max.x + m.left, area.y, w, area.h)
-    elseif mode.type == "right-half" then
-        local usableW = max.w - m.left - m.right - m.inner
-        local w = usableW * mode.ratio
-        local x = max.x + max.w - m.right - w
-        return hs.geometry.rect(x, area.y, w, area.h)
+    elseif mode.type == "left-half" or mode.type == "right-half" then
+        local w = (area.w - m.inner) * mode.ratio
+        if mode.type == "left-half" then return boundedRect(area.x, area.y, area.x+w, bottom) end
+        return boundedRect(right-w, area.y, right, bottom)
     elseif mode.type == "third" then
-        local thirdW = (area.w - m.inner * 2) / 3
-        local xPositions = {
-            area.x,
-            area.x + thirdW + m.inner,
-            area.x + (thirdW + m.inner) * 2
-        }
         -- pos 缺省只取宽度（全高窗口的 widthMode 只需要三分之一的宽度，位置另外记 relX）
-        return hs.geometry.rect(xPositions[mode.pos or 1], area.y, thirdW, area.h)
-    elseif mode.type == "corner" then
-        local halfW = (area.w - m.inner) / 2
-        local halfH = area.h / 2
-        local x, y
-        if mode.pos == "tl" then x, y = area.x, area.y
-        elseif mode.pos == "tr" then x, y = area.x + (area.w + m.inner) / 2, area.y
-        elseif mode.pos == "bl" then x, y = area.x, area.y + halfH
-        elseif mode.pos == "br" then x, y = area.x + (area.w + m.inner) / 2, area.y + halfH
+        local step, col = (area.w + m.inner) / 3, (mode.pos or 1) - 1
+        return boundedRect(area.x + step*col, area.y, area.x + step*(col+1) - m.inner, bottom)
+    elseif mode.type == "corner" or mode.type == "top-half" or mode.type == "bottom-half" then
+        local x, y = area.x, area.y
+        if mode.type == "corner" then
+            if mode.pos == "tr" or mode.pos == "br" then x = area.x + (area.w + m.inner)/2
+            elseif mode.pos == "tl" or mode.pos == "bl" then right = area.x + (area.w - m.inner)/2
+            else return nil end
         end
-        return hs.geometry.rect(x, y, halfW, halfH)
-    elseif mode.type == "top-half" then
-        return hs.geometry.rect(area.x, area.y, area.w, area.h * 0.5)
-    elseif mode.type == "bottom-half" then
-        return hs.geometry.rect(area.x, area.y + area.h * 0.5, area.w, area.h * 0.5)
+        local middle = area.y + area.h/2
+        if mode.type == "bottom-half" or mode.pos == "bl" or mode.pos == "br" then y = middle
+        else bottom = middle end
+        return boundedRect(x, y, right, bottom)
     elseif mode.type == "full-height" then
         -- 宽度优先按记下来的分栏宽度（1/3、1/2、2/3、5/6）在新屏幕上重算，
         -- 没有分栏信息时才退回屏幕像素比例
         local newW
         if mode.widthMode then
-            local wm = layoutFrameFor(mode.widthMode, max, win, targetScreen)
+            local wm = frameForArea(mode.widthMode, max, area, m)
             if wm and wm.w and wm.w > 0 then newW = wm.w end
         end
         newW = newW or max.w * mode.relW
         newW = math.min(newW, max.w)
         local newX = max.x + max.w * (mode.relX or 0)
         newX = math.max(max.x, math.min(newX, max.x + max.w - newW))
-        return hs.geometry.rect(newX, area.y, newW, area.h)
+        return hs.geometry.rect(exactPixel(newX), area.y, exactPixel(newW), area.h)
     elseif mode.type == "center-two-thirds" then
         -- 居中 2/3：宽度取可用宽度的 2/3，全高，水平居中
         local usableW = max.w - m.left - m.right - m.inner
@@ -642,98 +198,272 @@ function layoutFrameFor(mode, max, win, targetScreen)
         -- 在可用区域内居中，尺寸按记录的比例缩放
         local w = math.min(mode.relW * area.w, area.w)
         local h = math.min(mode.relH * area.h, area.h)
-        return hs.geometry.rect(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+        return hs.geometry.rect(exactPixel(area.x + (area.w - w) / 2), exactPixel(area.y + (area.h - h) / 2),
+            exactPixel(w), exactPixel(h))
     elseif mode.type == "free" then
         -- 自由：按相对整块屏幕的比例平移缩放
-        local w = math.min(mode.relW * max.w, max.w)
-        local h = math.min(mode.relH * max.h, max.h)
+        local w = math.min(exactPixel(mode.relW * max.w), max.w)
+        local h = math.min(exactPixel(mode.relH * max.h), max.h)
         local x = math.max(max.x, math.min(max.x + mode.relX * max.w, max.x + max.w - w))
         local y = math.max(max.y, math.min(max.y + mode.relY * max.h, max.y + max.h - h))
-        return hs.geometry.rect(x, y, w, h)
+        return hs.geometry.rect(exactPixel(x), exactPixel(y), w, h)
     end
 
     return nil
 end
 
--- 在新屏幕上应用布局模式（window_profile 按窗口属性重排时也会调用）
+-- 只计算目标矩形，跨屏移动和 Edge Dock 槽位重排也用它。
+function layoutFrameFor(mode, max, win, targetScreen)
+    if not mode or not max then return nil end
+    return frameForArea(mode, max, getUsableArea(max, win, targetScreen))
+end
+
+-- 保留控制台和其他模块直接按布局移动的入口。
 function applyLayoutMode(win, mode, screen)
     local frame = layoutFrameFor(mode, screen:frame(), win, screen)
     if frame then setWinFrame(win, frame) end
 end
 
 -- ============================================
--- 跨显示器移动窗口（保持布局模式）
+-- 单窗口操作
 -- ============================================
 
--- 获取当前屏幕的下一个屏幕（按 x 坐标排序，支持 3 屏以上循环切换）
-local function getNextScreen(currentScreen)
-    local allScreens = hs.screen.allScreens()
-    if #allScreens < 2 then return nil end
-    table.sort(allScreens, function(a, b)
-        local af = a:frame()
-        local bf = b:frame()
-        return af.x < bf.x
-    end)
-
-    local currentId = currentScreen:id()
-    local found = false
-    for _, screen in ipairs(allScreens) do
-        if found then
-            return screen
-        end
-        if screen:id() == currentId then
-            found = true
-        end
-    end
-    -- 当前屏幕是最右时，回到最左
-    return allScreens[1]
+-- 窗口藏入槽位后，辅助功能有时仍把它报告为焦点窗口。显示中的预览可照常调整。
+local function hiddenInDock(win, id)
+    local slot = dockSlotOf(win, id)
+    return slot and not slot.isShowing
 end
 
--- 跨显示器移动窗口（保持布局模式）
-local function moveToOtherScreen()
+-- 同一按键的定位、交换和属性记录使用同一份屏幕几何。
+local function readGeometry(win, screens)
+    local id = win:id()
+    if not id or id <= 0 or hiddenInDock(win, id) then return end
+    local frame = win:frame()
+    if not frame or frame.w <= 0 or frame.h <= 0 then return end
+    local screen = screenForWindowFrame(win, frame, screens)
+    local screenId = screen and screen:id()
+    if not screenId then return end
+    local max = screens[screenId] or screen:frame()
+    if not max or max.w <= 0 or max.h <= 0 then return end
+    screens[screenId] = max
+    local area, m = getUsableArea(max, win, screen)
+    if area.w < 1 or area.h < 1 then return end
+    return {win = win, id = id, frame = frame, screenId = screenId,
+        max = max, area = area, margin = m, screens = screens}
+end
+
+local function geometryOf(win, screens)
+    if not win then return end
+    -- 焦点缓存和过滤器中的窗口可能刚被关闭，不能用残缺的几何覆盖撤销点。
+    local ok, g = pcall(readGeometry, win, screens or {})
+    if ok then return g end
+end
+
+local function place(g, target, remember)
+    if not target or target.w < 1 or target.h < 1 then return false end
+    -- setFrame 同样会向下取整。重复居中、最大化或贴边时保留真正的上一个位置。
+    local frame = g.frame
+    if math.floor(frame.x) == math.floor(target.x) and math.floor(frame.y) == math.floor(target.y)
+        and math.floor(frame.w) == math.floor(target.w) and math.floor(frame.h) == math.floor(target.h) then
+        -- 用户明确选择当前位置时，取消换屏期间排队的旧校验。
+        if WindowProfile and WindowProfile.userChanged then WindowProfile.userChanged(g.win, frame, g.screens) end
+        return true
+    end
+    if not setWinFrame(g.win, target, nil, frame, g.screens) then return false end
+    if remember then saveWindowState(g.win, frame, g.id) end
+    return true
+end
+
+-- 左右两侧使用同一套宽度与边距计算。只有实际位置与上次写入相符才推进档位。
+local function halfScreen(side)
+    local g = geometryOf(hs.window.focusedWindow())
+    if not g then return end
+    local mode = modeForArea(g.frame, g.max, g.area, g.margin)
+    local previous = cycleState[g.id]
+    local nextIndex = 1
+    if previous and mode and mode.type == side and mode.ratio == WIDTH_FRACTIONS[previous] then
+        nextIndex = previous % #WIDTH_FRACTIONS + 1
+    end
+    local target = {type = side, ratio = WIDTH_FRACTIONS[nextIndex]}
+    local remember = not mode or not windowHistory[g.id]
+    if place(g, frameForArea(target, g.max, g.area, g.margin), remember) then
+        cycleState[g.id] = nextIndex
+    end
+end
+
+Shortcuts.bind("left", function() halfScreen("left-half") end)
+Shortcuts.bind("right", function() halfScreen("right-half") end)
+
+-- 连按同一方向时依次经过三个位置。换方向、手动挪开后从对应边缘开始。
+local function thirdScreen(step)
+    local g = geometryOf(hs.window.focusedWindow())
+    if not g then return end
+    local state = thirdCycleState[g.id]
+    local pos = step == 1 and 1 or 3
+    local width = (g.area.w - g.margin.inner * 2) / 3
+    if state and state.step == step and approx(g.frame.w, width, 30)
+        and approx(g.frame.x, g.area.x + (width + g.margin.inner) * (state.pos - 1), 10) then
+        pos = (state.pos - 1 + step) % 3 + 1
+    end
+    local target = frameForArea({type = "third", pos = pos}, g.max, g.area, g.margin)
+    if place(g, target, true) then thirdCycleState[g.id] = {pos = pos, step = step} end
+end
+
+Shortcuts.bind("thirdLeft", function() thirdScreen(1) end)
+Shortcuts.bind("thirdRight", function() thirdScreen(-1) end)
+
+-- 固定布局与换屏重排共用计算方式。保留原尺寸的操作由回调计算位置。
+local function bindLayout(key, layout)
+    Shortcuts.bind(key, function()
+        local g = geometryOf(hs.window.focusedWindow())
+        if not g then return end
+        local target
+        if type(layout) == "function" then
+            target = layout(g.frame, g.area, g.max)
+        else
+            target = frameForArea(layout, g.max, g.area, g.margin)
+        end
+        place(g, target, true)
+    end)
+end
+
+bindLayout("top", {type = "top-half"})
+bindLayout("maximize", {type = "maximized"})
+bindLayout("topLeft", {type = "corner", pos = "tl"})
+bindLayout("topRight", {type = "corner", pos = "tr"})
+bindLayout("bottomLeft", {type = "corner", pos = "bl"})
+bindLayout("bottomRight", {type = "corner", pos = "br"})
+
+bindLayout("center", function(frame, area)
+    return hs.geometry.rect(area.x + (area.w - frame.w) / 2, area.y + (area.h - frame.h) / 2,
+        frame.w, frame.h)
+end)
+
+bindLayout("large", function(_, area)
+    local gap = 10
+    return boundedRect(area.x + gap, area.y + gap, area.x + area.w - gap, area.y + area.h - gap)
+end)
+
+bindLayout("height", function(frame, area)
+    return hs.geometry.rect(frame.x, area.y, frame.w, area.h)
+end)
+
+-- 贴边不留应用边距。
+bindLayout("edgeLeft", function(frame, _, max)
+    return hs.geometry.rect(max.x, frame.y, frame.w, frame.h)
+end)
+
+bindLayout("edgeRight", function(frame, _, max)
+    return hs.geometry.rect(max.x + max.w - frame.w, frame.y, frame.w, frame.h)
+end)
+
+Shortcuts.bind("undo", function()
+    restoreWindow(hs.window.focusedWindow())
+end)
+
+-- 居中窗口对称伸缩，靠右窗口保持右边缘，其他窗口保持左边缘。
+local function resizeWidth(delta)
+    local g = geometryOf(hs.window.focusedWindow())
+    if not g then return end
+    local frame, area, max = g.frame, g.area, g.max
+    local newW = math.min(frame.w + delta, area.w)
+    if delta < 0 then newW = math.min(area.w, math.max(newW, ResizeConfig.minWidth)) end
+    local actualDelta = newW - frame.w
+    local newX = frame.x
+    if approx(frame.x, area.x + (area.w - frame.w) / 2, 20) then
+        newX = frame.x - actualDelta / 2
+    elseif approx(frame.x + frame.w, area.x + area.w, 20) or approx(frame.x + frame.w, max.x + max.w, 20) then
+        newX = frame.x - actualDelta
+    end
+    newX = math.max(area.x, math.min(newX, area.x + area.w - newW))
+    place(g, hs.geometry.rect(newX, frame.y, newW, frame.h))
+end
+
+Shortcuts.bind("wider", function() resizeWidth(ResizeConfig.step) end)
+Shortcuts.bind("narrower", function() resizeWidth(-ResizeConfig.step) end)
+
+-- ============================================
+-- 显示器切换
+-- ============================================
+
+-- 连续左右移动只重放最后一次。窗口关闭、改了布局或没有相邻屏时不补写。
+local pendingMoves = {}
+local function moveToAdjacentScreen(direction)
     local win = hs.window.focusedWindow()
     if not win then return end
-
-    local currentScreen = win:screen()
-    if not currentScreen then
-        log("未获取到当前屏幕")
-        return
-    end
-
-    local targetScreen = getNextScreen(currentScreen)
-    if not targetScreen then
-        Feedback.show("❌", "只有一个显示器，无法移动", { timeout = 1 })
-        return
-    end
-
-    -- 检测当前布局模式
-    local oldFrame = win:frame()
-    if not oldFrame then return end
-    local mode = detectLayoutModeForFrame(oldFrame, currentScreen:frame(), win, currentScreen)
-
-    -- 直接用 setFrame 移动窗口到目标屏幕（moveToScreen 在某些应用上不可靠）
-    if mode then
-        applyLayoutMode(win, mode, targetScreen)
-    else
-        -- 没有标准布局，保持原大小，将窗口中心对准目标屏幕中心
-        local targetMax = targetScreen:frame()
-        local newX = targetMax.x + (targetMax.w - oldFrame.w) / 2
-        local newY = targetMax.y + (targetMax.h - oldFrame.h) / 2
-        setWinFrame(win, hs.geometry.rect(newX, newY, oldFrame.w, oldFrame.h))
-    end
-
-    log("已移动到 %s", targetScreen:name() or "?")
+    local valid, id = pcall(win.id, win)
+    if not valid or not id or id <= 0 or hiddenInDock(win, id) then return end
+    local mode = WindowProfile and WindowProfile.getMode(win)
+    local ok, moved = pcall(win[direction], win)
+    if not ok or not moved or not WindowProfile then return end
+    local async = AutoPolicy.async
+    if pendingMoves[id] then async.cancel(pendingMoves[id]) end
+    local timer
+    timer = async.after(0.15, function()
+        if pendingMoves[id] ~= timer then return end
+        pendingMoves[id] = nil
+        pcall(function()
+            if win:id() ~= id or hiddenInDock(win, id) or WindowProfile.getMode(win) ~= mode then return end
+            WindowProfile.apply(win, mode)
+        end)
+    end)
+    pendingMoves[id] = timer
 end
 
--- Ctrl+Alt+Cmd + ↓：跨显示器移动（保持布局模式）
-Shortcuts.bind("otherScreen", moveToOtherScreen)
+Shortcuts.bind("east", function() moveToAdjacentScreen("moveOneScreenEast") end)
+Shortcuts.bind("west", function() moveToAdjacentScreen("moveOneScreenWest") end)
 
--- ============================================
--- 屏幕变化后的窗口重排
--- ============================================
--- 以前这里只把「看起来是全高」的窗口高度补满新屏幕，宽度仍沿用旧屏幕的像素值。
--- 现在统一交给 lib/window_profile.lua：每个窗口记录布局属性（半屏 / 居中 / 1/3 ...），
--- 显示器变化后按属性在新屏幕上重新计算，自由窗口则按屏幕相对比例适配。
+-- 从左到右循环，同一列按从上到下。每块屏幕只读一次边界，不改变系统枚举顺序。
+local function before(a, b)
+    if a.max.x ~= b.max.x then return a.max.x < b.max.x end
+    if a.max.y ~= b.max.y then return a.max.y < b.max.y end
+    return a.screenId < b.screenId
+end
+
+local function getNextScreen(current)
+    local first, following
+    local cache = current.screens
+    for _, screen in ipairs(cache.screens or hs.screen.allScreens()) do
+        local id = screen:id()
+        if id and id ~= current.screenId then
+            local ok, max = pcall(screen.frame, screen)
+            if ok and max and max.w > 0 and max.h > 0 then
+                cache[id] = max
+                local candidate = {screen = screen, screenId = id, max = max}
+                if not first or before(candidate, first) then first = candidate end
+                if before(current, candidate) and (not following or before(candidate, following)) then
+                    following = candidate
+                end
+            end
+        end
+    end
+    return following or first
+end
+
+local function moveToOtherScreen()
+    local g = geometryOf(hs.window.focusedWindow())
+    if not g then return end
+    local nextScreen = getNextScreen(g)
+    if not nextScreen then
+        return Feedback.show("❌", "只有一个显示器，无法移动", {timeout = 1})
+    end
+
+    -- 手动固定为自由布局时，即便接近某个分栏宽度也不应重新吸附。
+    local saved = WindowProfile and WindowProfile.getMode and WindowProfile.getMode(g.win)
+    local mode = saved and saved.pinned and saved or modeForArea(g.frame, g.max, g.area, g.margin)
+    local max, target = nextScreen.max
+    if mode then
+        target = layoutFrameFor(mode, max, g.win, nextScreen.screen)
+    else
+        -- 自由窗口保持原有尺寸，按目标屏幕居中。
+        local frame = g.frame
+        target = hs.geometry.rect(max.x + (max.w - frame.w) / 2, max.y + (max.h - frame.h) / 2,
+            frame.w, frame.h)
+    end
+    if place(g, target) then log("已移动到 %s", nextScreen.screen:name() or "?") end
+end
+
+Shortcuts.bind("otherScreen", moveToOtherScreen)
 
 -- ============================================
 -- 与上一个焦点窗口交换位置与前后层次（大小不变）
@@ -742,29 +472,43 @@ Shortcuts.bind("otherScreen", moveToOtherScreen)
 local previousFocusedWindow = nil
 local currentFocusedWindow = nil
 
--- 监听焦点变化，记录上一个焦点窗口，并让 focusedWindow 缓存失效
+-- 同时接收启动时已有的焦点，第一次切换窗口后即可交换。
 local swapFilter = hs.window.filter.new(true)
+local function clearFocusCache()
+    if invalidateFocusedWindowCache then invalidateFocusedWindowCache() end
+end
+
 swapFilter:subscribe(hs.window.filter.windowFocused, function(win)
-    -- 焦点变化时使 hs.window.focusedWindow 缓存失效（定义于 window_focus.lua）
-    if _G.invalidateFocusedWindowCache then
-        _G.invalidateFocusedWindowCache()
-    end
+    clearFocusCache()
     if win and win ~= currentFocusedWindow then
         previousFocusedWindow = currentFocusedWindow
         currentFocusedWindow = win
     end
-end)
+end, true)
+
+-- 关闭窗口或切到无窗口应用时，未必立即有下一次 windowFocused。
+if hs.window.filter.windowUnfocused then
+    swapFilter:subscribe(hs.window.filter.windowUnfocused, clearFocusCache)
+end
+if hs.window.filter.windowDestroyed then
+    swapFilter:subscribe(hs.window.filter.windowDestroyed, function(win)
+        if win == currentFocusedWindow then currentFocusedWindow = nil end
+        if win == previousFocusedWindow then previousFocusedWindow = nil end
+        clearFocusCache()
+    end)
+end
 
 -- 取窗口的布局属性：优先按当前几何识别（识别不出时才用 lib/window_profile.lua 里
 -- 切换屏幕时保存的属性），仍识别不出就按屏幕相对比例当作「自由」
 -- 注意顺序：WindowProfile 的记录有 0.4s 防抖，刚交换完马上再按一次时记录还是旧的，
 -- 若优先用记录，第二次计算出的位置和第一次一样，看起来就像「第二次没反应」
-local function layoutModeOf(win, frame, max, screen)
-    local mode = detectLayoutModeForFrame(frame, max, win, screen)
+local function layoutModeOf(g)
+    local frame, max = g.frame, g.max
+    local mode = modeForArea(frame, max, g.area, g.margin)
     if mode then return mode end
 
     if WindowProfile and WindowProfile.getMode then
-        mode = WindowProfile.getMode(win)
+        mode = WindowProfile.getMode(g.win)
         if mode then return mode end
     end
 
@@ -778,11 +522,10 @@ local function layoutModeOf(win, frame, max, screen)
 end
 
 -- 按布局属性求该属性对应的「位置」（左上角坐标）
--- 尺寸由调用方传入窗口自己的 w/h：只取位置，大小不动；
--- 坐标基于可用区域，并保证窗口不会越出可用区域
-local function positionForMode(mode, max, win, w, h, screen)
-    if not mode or not max then return nil end
-    local area, m = getUsableArea(max, win, screen)
+-- 保留自身大小，按自身的应用边距限制位置。
+local function positionForMode(mode, g)
+    local area, m, max = g.area, g.margin, g.max
+    local w, h = g.frame.w, g.frame.h
     local t = mode.type
     local x, y = area.x, area.y
 
@@ -814,86 +557,71 @@ local function positionForMode(mode, max, win, w, h, screen)
 
     x = math.max(area.x, math.min(x, area.x + area.w - w))
     y = math.max(area.y, math.min(y, area.y + area.h - h))
-    return x, y
+    return hs.geometry.rect(exactPixel(x), exactPixel(y), w, h)
 end
 
--- 一次枚举同时查找两个窗口，只有两者都在层叠列表里时才交换前后关系。
-local function rearWindow(win, prev)
+-- isVisible() 也可能命中另一个桌面的窗口。只有两者都在当前桌面的层叠列表中才交换。
+local function swapOrder(current, previous)
     local ok, list = pcall(hs.window.orderedWindows)
     if not ok or not list then return end
-    local id, prevId = win:id(), prev:id()
-    if not id or not prevId then return end
     local seen, seenPrev
-    for _, w in ipairs(list) do
-        local wid = w:id()
-        if wid == id then
-            if seenPrev then return win end
+    for _, win in ipairs(list) do
+        local valid, id = pcall(win.id, win)
+        if valid and id == current.id then
+            if seenPrev then return true, current.win end
             seen = true
-        elseif wid == prevId then
-            if seen then return prev end
+        elseif valid and id == previous.id then
+            if seen then return true, previous.win end
             seenPrev = true
         end
     end
+    -- orderedWindows 跳过没有 Dock 图标的辅助应用。仅在列表缺失时补查，
+    -- 确认两个窗口都在当前桌面才交换，前后顺序不明时不改焦点。
+    local byPid = {}
+    return (seen or windowOnCurrentSpace(current, byPid, true))
+        and (seenPrev or windowOnCurrentSpace(previous, byPid, true))
+end
+
+local function canSwapPrevious(win)
+    if not win or not win:isStandard() then return false end
+    if win.isVisible and not win:isVisible() then return false end
+    return not (win.isFullScreen and win:isFullScreen())
 end
 
 local function swapWithPreviousWindow()
-    local win = hs.window.focusedWindow()
-    if not win then
-        Feedback.show("❌", "没有选中窗口", { timeout = 1 })
-        return
+    local screens = {}
+    local current = geometryOf(hs.window.focusedWindow(), screens)
+    if not current then return Feedback.show("❌", "没有选中窗口", {timeout = 1}) end
+    local ok, usable = pcall(canSwapPrevious, previousFocusedWindow)
+    local previous = ok and usable and geometryOf(previousFocusedWindow, screens)
+    if not previous then return Feedback.show("❌", "没有上一个窗口", {timeout = 1}) end
+    if previous.id == current.id then
+        return Feedback.show("❌", "没有可交换的窗口", {timeout = 1})
+    end
+    if previous.screenId ~= current.screenId then
+        return Feedback.show("❌", "窗口不在同一屏幕，无法交换", {timeout = 1})
     end
 
-    local prev = previousFocusedWindow
-    local ok, isPrevValid = pcall(function()
-        return prev and prev:isStandard()
-    end)
-    if not ok or not isPrevValid then
-        Feedback.show("❌", "没有上一个窗口", { timeout = 1 })
-        return
+    local available, toFront = swapOrder(current, previous)
+    if not available then return Feedback.show("❌", "当前桌面没有可交换的窗口", {timeout = 1}) end
+    local target = positionForMode(layoutModeOf(previous), current)
+    local otherTarget = positionForMode(layoutModeOf(current), previous)
+    if not setWinFrame(current.win, target, nil, current.frame, screens) then
+        return Feedback.show("❌", "窗口交换失败", {timeout = 1})
+    end
+    if not setWinFrame(previous.win, otherTarget, nil, previous.frame, screens) then
+        local restored = setWinFrame(current.win, current.frame, nil, target, screens)
+        return Feedback.show("❌", restored and "窗口交换失败" or "窗口交换失败，当前窗口未能还原", {timeout = 1})
     end
 
-    if prev:id() == win:id() then
-        Feedback.show("❌", "没有可交换的窗口", { timeout = 1 })
-        return
-    end
-
-    -- 只在同一屏幕内交换，避免跨屏幕坐标混乱
-    local screen1 = win:screen()
-    local screen2 = prev:screen()
-    if not screen1 or not screen2 or screen1:id() ~= screen2:id() then
-        Feedback.show("❌", "窗口不在同一屏幕，无法交换", { timeout = 1 })
-        return
-    end
-
-    local frame1 = win:frame()
-    local frame2 = prev:frame()
-    local max = screen1:frame()
-
-    -- 前后关系（谁在前面）也要交换：先记下当前层叠顺序，原来看不到的窗口换到前面
-    local toFront = rearWindow(win, prev)
-
-    -- 只交换位置：位置取对方「切换屏幕时保存的布局属性」对应的槽位（左半屏 / 居中 ...），
-    -- 大小保持各自原来的 w/h 不变；属性识别不出时退回直接交换左上角坐标
-    local x1, y1 = positionForMode(layoutModeOf(prev, frame2, max, screen2), max, win, frame1.w, frame1.h, screen1)
-    local x2, y2 = positionForMode(layoutModeOf(win, frame1, max, screen1), max, prev, frame2.w, frame2.h, screen2)
-    if not x1 then x1, y1 = frame2.x, frame2.y end
-    if not x2 then x2, y2 = frame1.x, frame1.y end
-
-    -- 保存状态以便还原
-    saveWindowState(win, frame1)
-    saveWindowState(prev, frame2)
-
-    local newFrame1 = hs.geometry.rect(x1, y1, frame1.w, frame1.h)
-    local newFrame2 = hs.geometry.rect(x2, y2, frame2.w, frame2.h)
-    setWinFrame(win, newFrame1)
-    setWinFrame(prev, newFrame2)
-
+    -- 两扇都写入成功后再更新撤销记录和焦点。
+    saveWindowState(current.win, current.frame, current.id)
+    saveWindowState(previous.win, previous.frame, previous.id)
     if toFront then
-        -- 换成前面，并让它持有焦点，避免看得见的是前面那个、按键却落到后面那个
-        pcall(function() toFront:raise() end)
-        pcall(function() toFront:focus() end)
+        pcall(toFront.raise, toFront)
+        pcall(toFront.focus, toFront)
+        clearFocusCache()
     end
 end
 
--- Ctrl+Option + X：与上一个焦点窗口交换位置与前后层次（大小不变）
 Shortcuts.bind("swap", swapWithPreviousWindow)

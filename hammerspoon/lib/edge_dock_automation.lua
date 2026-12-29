@@ -9,8 +9,7 @@ local log = require("feedback").logger("EdgeDock", "自动停靠")
 -- 微信主窗口只认下面几个标题：
 -- 微信 4.x 的聊天/文章窗口标题可能是 "WeChat (Window)"，小程序窗口标题是小程序名，
 -- 自动停靠一律不碰，避免把聊天/小程序窗口贴到槽位。
-local WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
-local WECHAT_MAIN_TITLES = { ["WeChat"] = true, ["Weixin"] = true, ["微信"] = true }
+local WECHAT_BUNDLE_ID = EdgeDock.bundleMap.WeChat
 -- 唤醒/显示器重排时微信窗口可能十几秒都取不到，10 秒会过早放弃；
 -- 超时后没有后续事件再触发停靠，所以这里留足恢复时间。
 local WECHAT_REOPEN_TIMEOUT = 60
@@ -22,9 +21,10 @@ local reopeningSlot
 
 local after = EdgeDock.after
 
-local function isWeChatName(appName)
-    local lower = string.lower(appName or "")
-    return lower == "wechat" or lower == "weixin" or lower == "微信"
+-- 持久化记录允许缺标题的旧格式。实际窗口必须明确显示主标题。
+local function mainTitle(win)
+    local ok, title = pcall(win.title, win)
+    if ok and title and title ~= "" and isWeChatMainWindowTitle(title) then return title end
 end
 
 -- 只处理真正的微信主程序（com.tencent.xinWeChat），排除同名的第二实例 WeChat2
@@ -34,185 +34,53 @@ local function isMainWeChatApp(appObj)
     return ok and bundleID == WECHAT_BUNDLE_ID
 end
 
--- 窗口是否真的在槽位里
--- 微信把窗口关掉再打开时，系统可能复用同一个窗口 ID；只比对 ID 会把“重开出来的
--- 窗口”误判成已停靠。因此额外校验窗口位置：未显示时必须位于隐藏点。
-local function isWindowInSlot(win, slot)
-    if not win or not slot or slot.winId ~= win:id() then return false end
-    if slot.isShowing then return true end
-
-    local frame = win:frame()
-    if not frame then return false end
-    local screen = EdgeDock.getSlotScreenFrame(slot)
-    local hideX = screen.x + screen.w - 1
-    local hideY = screen.y + screen.h - 1
-    return math.abs(frame.x - hideX) <= 5 and math.abs(frame.y - hideY) <= 5
-end
-
--- 窗口是否已经在某个槽位里
-local function dockedSlotIndex(win)
-    if not win then return nil end
+-- 系统可能复用 ID，隐藏中的窗口还要核对实际位置。
+local function availableId(win, targetSlot)
+    local ok, id = pcall(win.id, win)
+    if not ok or not id or id <= 0 then return end
     for i, slot in pairs(EdgeDock.slots) do
-        if isWindowInSlot(win, slot) then
-            return i
+        if slot.winId == id and EdgeDock.isSlotWindowAlive(slot)
+            and (i ~= targetSlot or slot.isShowing
+                or EdgeDock.isHiddenFrame(EdgeDock.readFrame(win), EdgeDock.getSlotScreenFrame(slot))) then
+            return
         end
     end
-    return nil
+    return id
 end
 
--- 确认目标槽位可用：
---   · 空槽位 -> 可用
---   · 槽位里是已经贴边的微信主窗口 -> 不可用（已经在里面了）
---   · 槽位里是微信主窗口但记录已过期（窗口被关掉后 ID 被复用/被移出来）-> 清记录，重新贴边
---   · 槽位里是已关闭的微信窗口，或旧逻辑误停靠的微信聊天/小程序窗口 -> 清掉，可用
---   · 槽位里是其它应用 -> 不可用（不抢占别人的槽位）
-local function prepareTargetSlot(targetSlot)
-    local slot = EdgeDock.slots[targetSlot]
-    if not slot then return true end
+local mainSlot = EdgeDock.isMainWeChatSlot
 
-    local win = EdgeDock.isSlotWindowAlive(slot) and slot.win or (slot.winId and hs.window.get(slot.winId))
-    local title = win and win:title() or ""
-    if win and win:isStandard() and WECHAT_MAIN_TITLES[title] then
-        if isWindowInSlot(win, slot) then
-            return false
-        end
-        -- 窗口还在但并没有处于贴边位置，说明槽位记录过期，直接重新贴边
-        log("槽位 " .. targetSlot .. " 记录已过期，重新贴边")
-        EdgeDock.setSlot(targetSlot, nil)
-        EdgeDock.refreshBars()
-        return true
-    end
-
-    if not isWeChatName(slot.appName) then
-        return false
-    end
-
-    log("清理槽位 " .. targetSlot .. " 中的非主窗口 "
-        .. tostring(slot.appName) .. " title=[" .. tostring(title) .. "]")
-    EdgeDock.clearSlot(targetSlot)
-    EdgeDock.refreshBars()
-    EdgeDock.saveState()
-    return true
+-- 稳定且不是「自由/居中」的异常小比例才停靠；
+-- 如果一直不可信，最终超时也会继续（后面 resolveDockLayout / 默认 mode 会兜底）
+local function acceptableFrame(win, frame)
+    if not (WindowProfile and WindowProfile.isImplausibleMode) then return true end
+    local ok, plausible = pcall(function()
+        local screen = screenForWindowFrame(win, frame)
+        if not screen then return true end
+        local mode = detectLayoutModeForFrame(frame, screen:frame(), win, screen)
+        return not WindowProfile.isImplausibleMode(mode)
+    end)
+    return not ok or plausible
 end
 
--- 窗口若落在屏幕外（例如上次隐藏时被关掉），先摆回可见区域，
--- 避免 dockWindow 把屏幕外坐标记成 originalFrame，之后恢复时窗口"消失"
-local function ensureWindowOnScreen(win)
-    local frame = win:frame()
-    local screen = win:screen()
-    if not frame or not screen then return end
-    local sf = screen:frame()
-    if frame.x >= sf.x + sf.w - 10 or frame.y >= sf.y + sf.h - 10 then
-        setWinFrame(win, hs.geometry.rect(
-            sf.x + (sf.w - frame.w) / 2,
-            sf.y + (sf.h - frame.h) / 2,
-            frame.w, frame.h))
+-- 最多取 12 次样本。目标已改变时先退出，避免对刚失效的窗口继续做 AX 查询。
+local function whenFrameStable(win, current, done)
+    local x, y, w, h
+    local remaining = 12
+    local function sample()
+        if not EdgeDock.canOperate() or not current() then return done(false) end
+        local ok, standard = pcall(win.isStandard, win)
+        local f = ok and standard and EdgeDock.readFrame(win)
+        if not f then return done(false) end
+        remaining = remaining - 1
+        if remaining == 0 or (x and math.abs(f.x - x) < 1 and math.abs(f.y - y) < 1
+                and math.abs(f.w - w) < 1 and math.abs(f.h - h) < 1 and acceptableFrame(win, f)) then
+            return done(true)
+        end
+        x, y, w, h = f.x, f.y, f.w, f.h
+        after(0.2, sample)
     end
-end
-
--- 等窗口 frame 稳定（连续两次采样一致）再继续
--- 应用刚启动/恢复时窗口尺寸可能还在变化（会短暂出现很小一坨），
--- 在动画中间记录停靠尺寸会把临时几何写进布局属性。超时则按最后一次几何继续。
-local function whenFrameStable(win, fn, attempts, interval, accept)
-    attempts = attempts or 8
-    interval = interval or 0.2
-    local last = nil
-
-    local function sample(n)
-        if not win then
-            fn(false)
-            return
-        end
-        local okStd, standard = pcall(function() return win:isStandard() end)
-        if not okStd or not standard then
-            fn(false)
-            return
-        end
-        local ok, frame = pcall(function() return win:frame() end)
-        if not ok or not frame then
-            fn(false)
-            return
-        end
-        if last
-            and math.abs(frame.x - last.x) < 1
-            and math.abs(frame.y - last.y) < 1
-            and math.abs(frame.w - last.w) < 1
-            and math.abs(frame.h - last.h) < 1 then
-            -- 尺寸稳定但内容不可信（例如启动中的临时小窗口）：继续等
-            if accept and not accept(frame) and n > 1 then
-                after(interval, function() sample(n - 1) end)
-                return
-            end
-            fn(true)
-            return
-        end
-        last = {x = frame.x, y = frame.y, w = frame.w, h = frame.h}
-        if n <= 1 then
-            fn(true)
-            return
-        end
-        after(interval, function() sample(n - 1) end)
-    end
-
-    sample(attempts)
-end
-
--- @param onDocked 可选回调：真正停靠完成后调用，参数为是否停靠成功
-local function dockWeChatMainWindow(win, targetSlot, onDocked)
-    if not win then return false end
-
-    local existingSlot = dockedSlotIndex(win)
-    if existingSlot then
-        if existingSlot ~= targetSlot then
-            log("微信主窗口已在槽位 " .. existingSlot .. "，不重复停靠")
-        end
-        return false
-    end
-
-    if not prepareTargetSlot(targetSlot) then
-        log("槽位 " .. targetSlot .. " 已被占用，跳过")
-        return false
-    end
-
-    local function doDock()
-        -- 等待期间窗口可能已被停靠/关闭/替换，重新确认
-        local okStd, standard = false, false
-        if win then okStd, standard = pcall(function() return win:isStandard() end) end
-        if not okStd or not standard then
-            if onDocked then onDocked(false) end
-            return
-        end
-        if dockedSlotIndex(win) then
-            if onDocked then onDocked(false) end
-            return
-        end
-        if not prepareTargetSlot(targetSlot) then
-            log("槽位 " .. targetSlot .. " 已被占用，跳过")
-            if onDocked then onDocked(false) end
-            return
-        end
-
-        ensureWindowOnScreen(win)
-        log("将 WeChat 主窗口停靠到槽位 " .. targetSlot)
-        local ok = EdgeDock.dockWindow(win, targetSlot, {autoPeek = true})
-        if onDocked then onDocked(ok) end
-    end
-
-    -- 稳定且不是「自由/居中」的异常小比例才停靠；
-    -- 如果一直不可信，最终超时也会继续（后面 resolveDockLayout / 默认 mode 会兜底）
-    local function acceptableFrame(frame)
-        if not (WindowProfile and WindowProfile.isImplausibleMode) then return true end
-        local ok, plausible = pcall(function()
-            local screen = win and win:screen()
-            if not screen then return true end
-            local mode = detectLayoutModeForFrame(frame, screen:frame(), win)
-            return not WindowProfile.isImplausibleMode(mode)
-        end)
-        return not ok or plausible
-    end
-
-    whenFrameStable(win, doDock, 12, 0.2, acceptableFrame)
-    return true
+    sample()
 end
 
 local function stopWeChatReopenWait()
@@ -221,7 +89,7 @@ local function stopWeChatReopenWait()
         reopeningSlot = nil
     end
     if wechatReopenTimer then
-        wechatReopenTimer:stop()
+        AutoPolicy.async.cancel(wechatReopenTimer)
         wechatReopenTimer = nil
     end
 end
@@ -237,68 +105,89 @@ local function reopenWeChatMainWindow()
     end)
 end
 
--- 没有主窗口时：先重新打开，再轮询等待主窗口出现后自动贴边
--- showWhenReady=true 时，若鼠标仍停在槽位上，贴边后直接滑出窗口
--- preserved 用于窗口重开后沿用原来的 originalFrame / 布局属性，避免恢复位置丢失
-local function startDockWhenWeChatMainAppears(targetSlot, showWhenReady, preserved)
+-- 在原槽位上接回主窗口。保留原位置和显示器，避免把重开时的临时坐标写入状态文件。
+local function attachMain(index, slot, win, preview)
+    if EdgeDock.slots[index] ~= slot or not EdgeDock.canOperate() then return false end
+    local ok, id = pcall(win.id, win)
+    if not ok or not id or id <= 0 or EdgeDock.isAssigned(id, slot) then return false end
+    local title = mainTitle(win)
+    if not title then return false end
+    EdgeDock.cancelPointerTimers(slot)
+    slot.win, slot.winId, slot.winTitle = win, id, title
+    if slot.mode and WindowProfile and WindowProfile.isTrustedMode and WindowProfile.isTrustedMode(slot.mode) then
+        local frame, display = EdgeDock.getSlotScreenFrame(slot)
+        local target = frame and layoutFrameFor(slot.mode, frame, win, display)
+        if target then
+            slot.originalFrame = target
+            slot.currentSize = {w=target.w, h=target.h}
+        end
+        WindowProfile.tags[id] = slot.mode
+    end
+    -- 已找回主窗口，定位暂时失败也要保留绑定，下次悬停时可重试。
+    slot.isShowing, slot.lastWinFrame = false, nil
+    if preview and EdgeDock.isMouseOverSlot(index) then
+        EdgeDock.showPreview(index)
+    else
+        EdgeDock.hideWindow(index)
+    end
+    EdgeDock.refreshBars()
+    EdgeDock.saveState()
+    return true
+end
+
+local function dockWeChatMainWindow(win, targetSlot)
+    if not win or not availableId(win, targetSlot) then return false end
+    local previous = EdgeDock.slots[targetSlot]
+    if previous and not mainSlot(previous) then return false end
+
+    local function doDock(ready)
+        -- 窗口仍在变化时保留原绑定。等待中手动停靠或解除停靠的操作优先。
+        local id = ready and availableId(win, targetSlot)
+        if not id then return end
+        if previous then
+            if EdgeDock.isSlotWindowAlive(previous) and previous.winId ~= id then return end
+            attachMain(targetSlot, previous, win, true)
+        elseif mainTitle(win) then
+            EdgeDock.dockWindow(win, targetSlot, {autoPeek = true, recoverOffscreen = true})
+        end
+    end
+
+    whenFrameStable(win, function() return EdgeDock.slots[targetSlot] == previous end, doDock)
+    return true
+end
+
+-- 重开窗口稳定前保留原槽位。中途关闭、手动换槽、休眠或旧定时器回调都不能丢掉恢复目标。
+local function startDockWhenWeChatMainAppears(targetSlot, preserved)
     stopWeChatReopenWait()
-    -- 等待期间交给轮询处理，鼠标在同一槽位上移动时不再逐帧调用 hs.window.get。
     if preserved then
-        reopeningSlot = preserved.slot
-        reopeningSlot.reopening = true
+        reopeningSlot = preserved
+        preserved.reopening = true
     end
 
     local waited = 0
-    wechatReopenTimer = hs.timer.doEvery(WECHAT_POLL_INTERVAL, function()
+    wechatReopenTimer = AutoPolicy.async.every(WECHAT_POLL_INTERVAL, function()
+        if not EdgeDock.canOperate() then
+            stopWeChatReopenWait()
+            return
+        end
         waited = waited + WECHAT_POLL_INTERVAL
-
-        local win = findWeChatMainWindow()
-        if win then
-            wechatReopenTimer:stop()
+        if findWeChatMainWindow() then
             local pending = wechatReopenTimer
-            -- 等窗口完成创建/布局再停靠，避免记录到错误的原始位置
+            AutoPolicy.async.cancel(pending)
             after(0.5, function()
                 if wechatReopenTimer ~= pending then return end
-                stopWeChatReopenWait()
-                local mainWin = findWeChatMainWindow() or win
-                -- 等待期间保留了原槽位记录，真正停靠前再清掉，避免被当成已占用
-                if preserved then
-                    if EdgeDock.slots[targetSlot] ~= preserved.slot then return end
-                    EdgeDock.setSlot(targetSlot, nil)
+                local win = EdgeDock.canOperate() and findWeChatMainWindow()
+                if not win then stopWeChatReopenWait() return end
+                if not preserved then
+                    stopWeChatReopenWait()
+                    dockWeChatMainWindow(win, targetSlot)
+                    return
                 end
-                local docked = dockWeChatMainWindow(mainWin, targetSlot, function(ok)
-                    if not ok then return end
-                    local newSlot = EdgeDock.slots[targetSlot]
-                    if not newSlot then return end
-
-                    -- 重开后沿用窗口关闭前的布局属性；属性可信时按它在当前屏幕重算
-                    -- 恢复目标，而不是直接沿用可能已经过期的像素 frame
-                    local keepPreserved = preserved
-                        and not (WindowProfile and WindowProfile.isImplausibleMode
-                            and WindowProfile.isImplausibleMode(preserved.mode))
-                    if keepPreserved then
-                        if preserved.mode then
-                            newSlot.mode = preserved.mode
-                            local screen, targetScreen = EdgeDock.getSlotScreenFrame(newSlot)
-                            local target = layoutFrameFor(preserved.mode, screen, newSlot.win, targetScreen)
-                            if target then
-                                newSlot.originalFrame = target
-                                newSlot.currentSize = {w = target.w, h = target.h}
-                            elseif preserved.originalFrame then
-                                newSlot.originalFrame = preserved.originalFrame
-                            end
-                        elseif preserved.originalFrame then
-                            newSlot.originalFrame = preserved.originalFrame
-                        end
-                        EdgeDock.saveState()
-                    end
-                    if showWhenReady and EdgeDock.isMouseOverSlot(targetSlot) then
-                        EdgeDock.peekWindow(targetSlot)
-                    end
+                whenFrameStable(win, function() return wechatReopenTimer == pending end, function(ready)
+                    if wechatReopenTimer ~= pending then return end
+                    stopWeChatReopenWait()
+                    if ready then attachMain(targetSlot, preserved, win, true) end
                 end)
-                if not docked then
-                    log("主窗口已在槽位或槽位被占用，跳过停靠")
-                end
             end)
         elseif waited >= WECHAT_REOPEN_TIMEOUT then
             stopWeChatReopenWait()
@@ -311,8 +200,8 @@ end
 --   true  - 启动/窗口新建：直接停靠
 --   false - 应用重新激活：只在主窗口不存在（被误关）时重开，不打断正在使用的窗口
 local function autoDockWeChat(dockExisting, appName)
-    local targetSlot = AutoDockConfig["WeChat"]
-    if not targetSlot then return end
+    local targetSlot = EdgeDock.autoSlot(appName)
+    if not targetSlot or wechatReopenTimer then return end
     local canReopen = EdgeDock.autoReopenEnabled(appName)
     if not dockExisting and not canReopen then return end
 
@@ -325,13 +214,10 @@ local function autoDockWeChat(dockExisting, appName)
         return
     end
 
-    -- 已经在等待重开了，避免重复触发
-    if not canReopen or wechatReopenTimer then
-        return
-    end
-
-    if not prepareTargetSlot(targetSlot) then
-        log("槽位 " .. targetSlot .. " 已被占用，跳过重新打开微信主窗口")
+    if not canReopen then return end
+    local slot = EdgeDock.slots[targetSlot]
+    if slot then
+        if mainSlot(slot) then EdgeDock.recoverSlotWindow(targetSlot) end
         return
     end
 
@@ -341,16 +227,10 @@ end
 
 -- 供 Edge Dock 调用：鼠标停在槽位上时发现窗口已经关闭，
 -- 立即重开主窗口并贴边，而不是等 5 秒一次的校验定时器
-function EdgeDock.recoverSlotWindow(slotIndex)
+function EdgeDock.recoverSlotWindow(slotIndex, preview)
     local slot = EdgeDock.slots[slotIndex]
-    if not slot or not isWeChatName(slot.appName) then
-        return false
-    end
-
-    -- 只处理主窗口的槽位：手动停靠的文章/聊天/小程序窗口不在这里重开
-    if slot.winTitle and slot.winTitle ~= "" and not WECHAT_MAIN_TITLES[slot.winTitle] then
-        return false
-    end
+    -- 手动停靠的文章、聊天和小程序窗口不在这里重开。
+    if not EdgeDock.canOperate() or not slot or not mainSlot(slot) then return false end
 
     -- 只处理主微信实例的槽位（手动停靠 WeChat2 的窗口不在这里重开）
     if slot.win then
@@ -363,7 +243,7 @@ function EdgeDock.recoverSlotWindow(slotIndex)
         end
 
         local okTitle, title = pcall(function() return slot.win:title() end)
-        if okTitle and title and title ~= "" and not WECHAT_MAIN_TITLES[title] then
+        if okTitle and title and title ~= "" and not isWeChatMainWindowTitle(title) then
             return false
         end
     end
@@ -374,58 +254,40 @@ function EdgeDock.recoverSlotWindow(slotIndex)
     end
 
     local mainWin = findWeChatMainWindow()
-    if mainWin then
-        -- 主窗口其实还在（可能刚被系统恢复）：沿用原槽位的 originalFrame，
-        -- 只更新窗口引用后重新隐藏，避免重新停靠时把隐藏坐标记成恢复位置。
-        EdgeDock.cancelPointerTimers(slot)
-        slot.win = mainWin
-        slot.winId = mainWin:id()
-        slot.winTitle = mainWin:title() or slot.winTitle
-        EdgeDock.hideWindow(slotIndex)
-        EdgeDock.refreshBars()
-        EdgeDock.saveState()
-        log("槽位 " .. slotIndex .. " 的微信主窗口已恢复，重新贴边")
-        return true
-    end
+    if mainWin then return attachMain(slotIndex, slot, mainWin, preview) end
 
     if not EdgeDock.autoReopenEnabled(slot.appName) then return false end
     log("槽位 " .. slotIndex .. " 暂时找不到微信主窗口，重新打开并等待恢复")
-
-    -- 保存原槽位的恢复目标：重开后的窗口位置可能已经变了，
-    -- 不能把临时位置当成 originalFrame。
-    local preserved = { slot = slot, originalFrame = slot.originalFrame, mode = slot.mode }
 
     -- 等待期间保留槽位记录和 originalFrame：窗口可能只是唤醒后暂时取不到，
     -- 立刻清槽会让 bar 消失，恢复超时后也没有入口再重试。
     EdgeDock.cancelPointerTimers(slot)
     slot.isShowing = false
     slot.centeredPaused = false
-    slot.wasMouseInWindow = false
-    EdgeDock.refreshBars()
-    EdgeDock.saveState()
-
+    slot.lastPreviewCheck = nil
+    -- 绑定和持久化信息尚未变化，窗口稳定接回后再写入一次。
     reopenWeChatMainWindow()
-    startDockWhenWeChatMainAppears(slotIndex, true, preserved)
+    startDockWhenWeChatMainAppears(slotIndex, slot)
     return true
 end
 
 -- 应用启动监听器（自动停靠）
-EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventType, appObj)
+local function onApplication(appName, eventType, appObj)
     if eventType == hs.application.watcher.launched then
-        local targetSlot = AutoDockConfig[appName]
+        local targetSlot = EdgeDock.autoSlot(appName)
         if not targetSlot then
             return
         end
 
         -- 微信：只认主窗口，启动后等窗口创建完成再贴边
-        if isWeChatName(appName) then
+        if isWeChatAppName(appName) then
             if not isMainWeChatApp(appObj) then
-                log("忽略非主微信实例 " .. tostring(appObj and appObj:bundleID()))
+                log("忽略非主微信实例")
                 return
             end
             log("WeChat 启动，等待主窗口创建…")
             after(1.5, function()
-                autoDockWeChat(true, appName)
+                if EdgeDock.canOperate() then autoDockWeChat(true, appName) end
             end)
             return
         end
@@ -439,15 +301,20 @@ EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventTyp
         log(appName .. " 启动，等待窗口创建…")
 
         after(1.5, function()
-            local app = hs.application.get(appName)
-            if not app then
+            if not EdgeDock.canOperate() or EdgeDock.slots[targetSlot] then return end
+            -- 同名进程可能拥有完全不同的窗口，只使用发出本次启动事件的实例。
+            local app = appObj or EdgeDock.resolveApp(appName)
+            if not app or not EdgeDock.matchesOwner(app, appName) then
                 log("无法获取应用 " .. appName)
                 return
             end
 
             local target
-            for _, win in ipairs(app:allWindows()) do
-                if win:isStandard() then
+            local ok, windows = pcall(app.allWindows, app)
+            if not ok or not windows then return end
+            for _, win in ipairs(windows) do
+                local read, standard = pcall(win.isStandard, win)
+                if read and standard then
                     target = win
                     break
                 end
@@ -458,53 +325,61 @@ EdgeDock.autoDockWatcher = hs.application.watcher.new(function(appName, eventTyp
                 return
             end
 
-            if EdgeDock.slots[targetSlot] then
-                log("槽位 " .. targetSlot .. " 已被占用，跳过")
-                return
+            if EdgeDock.dockWindow(target, targetSlot, {autoPeek = true}) then
+                log("将 " .. appName .. " 停靠到槽位 " .. targetSlot)
             end
-
-            log("将 " .. appName .. " 停靠到槽位 " .. targetSlot)
-            EdgeDock.dockWindow(target, targetSlot, {autoPeek = true})
         end)
 
     elseif eventType == hs.application.watcher.activated then
         -- 微信窗口被误关后重新激活应用时，尝试重开主窗口并贴边。
         -- 主窗口还在（停靠中或正在显示）时不做任何事。
-        if not isWeChatName(appName) then return end
-        if not AutoDockConfig[appName] then return end
+        if not isWeChatAppName(appName) then return end
+        if not EdgeDock.autoSlot(appName) then return end
         if not isMainWeChatApp(appObj) then return end
         autoDockWeChat(false, appName)
     end
-end)
+end
 
 -- 兜底监听：微信主窗口被重新创建时（启动 / 误关后点 Dock 图标回来）自动贴边
-EdgeDock.autoDockWindowFilter = hs.window.filter.new("WeChat")
-EdgeDock.autoDockWindowFilter:subscribe(hs.window.filter.windowCreated, function(win)
+local function onWindow(win)
     local okApp, app = pcall(function() return win:application() end)
     if not okApp or not app then return end
     local okBundle, bundleID = pcall(function() return app:bundleID() end)
     if not okBundle or bundleID ~= WECHAT_BUNDLE_ID then return end
 
-    local title = win:title() or ""
-    if not WECHAT_MAIN_TITLES[title] then return end
+    if not mainTitle(win) then return end
 
-    local targetSlot = AutoDockConfig["WeChat"]
+    local okName, name = pcall(app.name, app)
+    local targetSlot = EdgeDock.autoSlot(okName and name or "WeChat")
     if not targetSlot then return end
 
     -- 等窗口完成布局再贴边
     after(0.8, function()
         -- 重开流程的轮询会负责停靠，这里不重复处理
-        if wechatReopenTimer then return end
+        if wechatReopenTimer or not EdgeDock.canOperate() then return end
         local mainWin = findWeChatMainWindow()
         if mainWin then
             dockWeChatMainWindow(mainWin, targetSlot)
         end
     end)
-end)
+end
 
--- 暴露给调试/验证使用
+-- 停止后重新启动会创建新的监听器。队列里迟到的旧事件不能作用于新会话。
+function EdgeDock.startAutomation()
+    if EdgeDock.autoDockWatcher then return end
+    local watcher
+    watcher = hs.application.watcher.new(function(...)
+        if EdgeDock.autoDockWatcher == watcher and EdgeDock.canOperate() then onApplication(...) end
+    end)
+    EdgeDock.autoDockWatcher = watcher
+    local filter = hs.window.filter.new({"WeChat", "Weixin", "微信"})
+    EdgeDock.autoDockWindowFilter = filter
+    filter:subscribe(hs.window.filter.windowCreated, function(win)
+        if EdgeDock.autoDockWindowFilter == filter and EdgeDock.canOperate() then onWindow(win) end
+    end)
+    watcher:start()
+    log("已启动")
+end
+
 EdgeDock.findWeChatMainWindow = findWeChatMainWindow
-
--- 启动自动停靠监听器
-EdgeDock.autoDockWatcher:start()
-log("已启动")
+EdgeDock.startAutomation()

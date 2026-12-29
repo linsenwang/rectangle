@@ -11,7 +11,7 @@ local displays = {builtin, external}
 hs = {
     configdir = "/path with 'space",
     timer = {doAfter=timer, doEvery=timer, delayed={new=timer}},
-    caffeinate = {watcher={new=watcher, systemDidWake=2}},
+    caffeinate = {watcher={new=watcher, systemWillSleep=1, systemDidWake=2}},
     screen = {watcher={new=watcher}, allScreens=function() return displays end},
     fs = {attributes=function(path)
         return {modification=path:match("%.m$") and sourceTime or binaryTime}
@@ -67,6 +67,45 @@ NightShift.apply()
 complete("off", "off")
 complete("status", "off")
 screens(false)
+assert(not task and not policy.busy)
+
+-- 唤醒时还没枚举到显示器，不应把短暂的空列表当作内屏并关闭夜览。
+NightShift.apply()
+complete("status", "on")
+local offline = snapshot
+snapshot = nil
+offline({external=false, lidClosed=false, screensAvailable=false})
+assert(not task and not policy.busy and policy.pendingReason)
+policy.changeTimer.fire()
+complete("status", "on")
+offline = snapshot
+snapshot = nil
+offline({external=false, lidClosed=false, screensAvailable=false})
+assert(not task and not policy.busy and not policy.pendingReason)
+NightShift.apply()
+complete("status", "on")
+local failedLid = snapshot
+snapshot = nil
+failedLid({external=true, lidClosed=false, lidKnown=false})
+assert(not task and not policy.busy, "查询失败不等于开盖")
+
+-- 睡眠取消自动写入，迟到回调与周期轮询都要等唤醒和切屏两个延时结束。
+NightShift.apply()
+complete("status", "off")
+screens(true)
+policy.wakeWatcher.fire(1)
+assert(task.terminated)
+complete("on", "", -1)
+policy.pollTimer.fire()
+NightShift.apply()
+assert(not task and not policy.busy)
+policy.wakeWatcher.fire(2)
+policy.screenWatcher.fire()
+policy.wakeTimer.fire()
+assert(not task)
+policy.changeTimer.fire()
+complete("status", "on")
+screens(true)
 assert(not task and not policy.busy)
 
 -- 手动控制期间丢弃正在进行的合盖查询，唤醒、轮询、重排和短暂无屏均不恢复。

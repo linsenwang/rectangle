@@ -11,24 +11,35 @@ local distances = setmetatable({}, weakKeys)
 
 local function valid(t,key)
     if type(t)~="table" or type(t.path)~="table" or #t.path~=shapes.samples then return false end
+    if t.retried~=nil and type(t.retried)~="boolean" then return false end
     if key=="d" or key=="z" then
         if t.balance~=nil then return false end
     elseif type(t.balance)~="number" or not (t.balance>0 and t.balance<1) then return false end
     for i=1,shapes.samples do
         local p=t.path[i]
         if type(p)~="table" or type(p.x)~="number" or type(p.y)~="number"
-            or math.abs(p.x)>1 or math.abs(p.y)>1 then return false end
+            or not (p.x>=-1 and p.x<=1 and p.y>=-1 and p.y<=1) then return false end
     end
     return true
 end
 
--- 样本不取平均。满额时只在新画法能增加覆盖范围时替换最相似的一对中的一个。
-local function insert(list, sample)
-    local nearest,index=math.huge,nil
+-- 识别时顺便找出最近样本。入库时要比较所有距离，不能只看支持范围内的样本。
+local function neighbors(list, sample, radius)
+    local nearest,index,support=math.huge,nil,0
     for i,t in ipairs(list) do
         local d=difference(t,sample)
         if d<nearest then nearest,index=d,i end
+        if radius and d<radius then
+            support=support+((t.retried and d<0.03) and 2 or 1)
+        end
     end
+    return {score=nearest,index=index},support
+end
+
+-- 样本不取平均。满额时只在新画法能增加覆盖范围时替换最相似的一对中的一个。
+local function insert(list, sample, near)
+    near=near or neighbors(list,sample)
+    local nearest,index=near.score,near.index
     if nearest<0.012 then
         -- 同一形状在不同跨度下可能只有短回程那次未通过抗抖检查。
         if not sample.retried or list[index].retried then return false end
@@ -62,28 +73,23 @@ end
 -- 两个不同的近邻共同支持，或与多次重试确认的轨迹高度接近。冲突时不猜。
 local function match(lists,drawing)
     local best,score,second=nil,math.huge,math.huge
+    local actionNear
     for key,feature in pairs(drawing.features) do
         local radius=key=="close" and 0.065 or 0.09
-        local nearest,support=math.huge,0
-        for _,sample in ipairs(lists[key]) do
-            local err=difference(feature,sample)
-            if err<radius then
-                nearest=math.min(nearest,err)
-                support=support+((sample.retried and err<0.03) and 2 or 1)
-            end
-        end
+        local near,support=neighbors(lists[key],feature,radius)
+        if key==drawing.action then actionNear=near end
         if support>=2 then
-            if nearest<score then
-                best,score,second=key,nearest,score
+            if near.score<score then
+                best,score,second=key,near.score,score
             else
-                second=math.min(second,nearest)
+                second=math.min(second,near.score)
             end
         end
     end
     if best and (second-score<0.025 or (drawing.action and best~=drawing.action)) then
         return nil,true
     end
-    return drawing.action or best,false,best
+    return drawing.action or best,false,best,actionNear
 end
 
 function M.new(read,write)
@@ -101,9 +107,9 @@ function M.new(read,write)
         end
     end
 
-    local function remember(source,key,sample)
+    local function remember(source,key,sample,near)
         local list=store[source][key]
-        if insert(list,sample) then write(source,key,list) end
+        if insert(list,sample,near) then write(source,key,list) end
     end
 
     -- 候选只暂存在内存，不能参与判定。多次相近的观测才晋升，单次重试不会改规则。
@@ -128,7 +134,7 @@ function M.new(read,write)
         previous=nil
         local drawing=shapes.analyze(points,minSize)
         if not drawing then return end
-        local result,ambiguous,learned=match(store[source],drawing)
+        local result,ambiguous,learned,near=match(store[source],drawing)
         if ambiguous then return end
         if not result then
             previous={source=source,at=now,features=drawing.features}
@@ -136,7 +142,7 @@ function M.new(read,write)
         end
         local sample=drawing.features[result]
         if drawing.confident then
-            remember(source,result,sample)
+            remember(source,result,sample,near)
             -- 仅可靠的内置手势可以给紧邻的漏识别轨迹提供重试证据，不补发动作。
             if prev and prev.source==source and now-prev.at<=2.5 then
                 local missed=prev.features[result]

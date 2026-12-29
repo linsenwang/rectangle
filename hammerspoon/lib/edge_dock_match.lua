@@ -23,333 +23,203 @@ return function(EdgeDock)
         return ok and alive, standard
     end
 
-    -- 解析槽位对应的应用实例
-    -- 微信可能存在同名的第二实例（如 WeChat2，bundleID 不同），hs.application.get("WeChat")
-    -- 可能拿到没有窗口的那个实例，导致后续 allWindows() 为空、找不到窗口。
-    -- 这里优先返回「拥有目标窗口（winId 或标题匹配）」的那个实例。
-    function EdgeDock.resolveApp(appName, winId, winTitle)
-        local bundleID = EdgeDock.bundleMap[appName]
-        local byBundle, byName = nil, nil
-
-        -- 同名实例共用一次窗口查询。
-        local win = winId and winId > 0 and hs.window.get(winId)
-        local owner = win and win:application()
-        local function hasTargetWindow(app)
-            if owner and owner:pid() == app:pid() then return true end
-            if winTitle and winTitle ~= "" then
-                local ok, wins = pcall(function() return app:allWindows() end)
-                if ok and wins then
-                    for _, w in ipairs(wins) do
-                        if w:title() == winTitle then
-                            return true
-                        end
-                    end
-                end
-            end
-            return false
-        end
-
-        for _, app in ipairs(hs.application.runningApplications()) do
-            local okb, bid = pcall(function() return app:bundleID() end)
-            local okn, name = pcall(function() return app:name() end)
-            local isBundle = okb and bundleID and bid == bundleID
-            local isName = okn and name == appName
-            if isBundle or isName then
-                if hasTargetWindow(app) then
-                    return app, win
-                end
-                if isBundle and not byBundle then byBundle = app end
-                if isName and not byName then byName = app end
-            end
-        end
-
-        return byBundle or byName or hs.application.get(appName), win
+    -- 失联路径中窗口或应用可能在枚举后随时退出。
+    local function read(object, method)
+        if not object or not object[method] then return nil end
+        local ok, value = pcall(object[method], object)
+        if ok then return value end
     end
 
-    -- 验证槽位窗口是否仍然有效（后台定时器使用）
-    -- 定时器在判活失败后已按 ID 搜过一次，连同应用一起复用本轮查询结果（包括未找到）。
-    function EdgeDock.validateSlot(slotIndex, resolvedApp, resolvedWin)
-        local slot = EdgeDock.slots[slotIndex]
-        if not slot then return nil end
-
-        -- 快速路径：缓存的窗口对象还有效就不做 hs.window.get(id)（30-40 ms 全量 AX 枚举）
-        if not resolvedApp and EdgeDock.isSlotWindowAlive(slot) then
-            return slot
-        end
-
-        EdgeDock.cancelPointerTimers(slot)
-        local oldWinId = slot.winId
-        local appName = slot.appName or "unknown"
-
-        -- 检查 winId 是否有效（不为 0 或 -1）
-        if not oldWinId or oldWinId == 0 or oldWinId == -1 then
-            logCheck("槽位 " .. slotIndex .. " " .. appName .. " winId=" .. tostring(oldWinId) .. " 无效，尝试重新连接…")
-            -- winId 无效，尝试重新连接
-            local reconnectedWin = EdgeDock.tryReconnect(slot, resolvedApp)
-            if reconnectedWin then
-                local newWinId = reconnectedWin:id()
-                logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接成功，新 winId=" .. tostring(newWinId))
-                slot.win = reconnectedWin
-                slot.winId = newWinId
-                return slot
-            end
-            logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接失败")
-            return nil
-        end
-
-        -- 尝试通过 winId 获取窗口对象
-        local win = resolvedWin
-        if not resolvedApp then win = hs.window.get(oldWinId) end
-        if win then
-            -- 窗口仍然存在，检查是否和之前是同一个窗口对象
-            local currentWinId = win:id()
-            if currentWinId ~= oldWinId then
-                logCheck("槽位 " .. slotIndex .. " " .. appName .. " winId 变化 " .. tostring(oldWinId) .. " → " .. tostring(currentWinId))
-                slot.winId = currentWinId
-            end
-
-            -- 检查窗口是否是标准窗口
-            if win:isStandard() then
-                slot.win = win
-                return slot
-            else
-                -- 窗口存在但不是标准窗口（可能是休眠后的临时状态）
-                logCheck("槽位 " .. slotIndex .. " " .. appName .. " 窗口存在但非标准，可能是临时状态")
-                -- 仍然返回 slot，但不更新 win（让定时器后续再试）
-                return slot
-            end
-        else
-            logCheck("槽位 " .. slotIndex .. " " .. appName .. " winId=" .. tostring(oldWinId) .. " 获取失败，尝试重新连接…")
-        end
-
-        -- winId 失效，尝试重新连接
-        local reconnectedWin = EdgeDock.tryReconnect(slot, resolvedApp)
-        if reconnectedWin then
-            local newWinId = reconnectedWin:id()
-            if newWinId and newWinId ~= 0 then
-                logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接成功，新 winId=" .. tostring(newWinId))
-                slot.win = reconnectedWin
-                slot.winId = newWinId
-                return slot
-            else
-                logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接成功但 winId 无效=" .. tostring(newWinId))
-                -- 仍然返回 slot，等待下次验证
-                slot.win = reconnectedWin
-                return slot
-            end
-        end
-
-        -- 窗口已关闭或无法重新连接
-        logCheck("槽位 " .. slotIndex .. " " .. appName .. " 重新连接失败")
-        return nil
+    function EdgeDock.isMainWeChatSlot(item)
+        return isWeChatAppName(item.appName) and isWeChatMainWindowTitle(item.winTitle)
+            and (not item.bundleID or item.bundleID == EdgeDock.bundleMap.WeChat)
     end
 
-    -- 辅助函数：尝试重新连接窗口
-    -- 注意：此函数只在确认能找到原窗口时才返回窗口，否则返回 nil
-    function EdgeDock.tryReconnect(slot, resolvedApp)
+    -- 有可靠的 bundle ID 时不再降级为同名匹配。旧格式按已知映射或完整应用名查找。
+    function EdgeDock.matchesOwner(app, name, bundleID)
+        local expected = bundleID or EdgeDock.bundleMap[name]
+        if not expected then return read(app, "name") == name end
+        local actual = read(app, "bundleID")
+        if actual and actual ~= "" then return actual == expected end
+        if read(app, "name") == name then return nil end -- 同名但暂时无法确认
+        return false
+    end
 
-        if not slot or not slot.appName then
-            logReconnect("失败 槽位数据不完整")
-            return nil
-        end
-
-        logReconnect("开始 app=" .. slot.appName .. " savedWinId=" .. tostring(slot.winId) .. " savedTitle=" .. tostring(slot.winTitle))
-
-        -- 已按 ID 查找失败或 ID 无效，按标题选择同名实例即可。
-        local app = resolvedApp or EdgeDock.resolveApp(slot.appName, nil, slot.winTitle)
-        if not app then
-            local bundleID = EdgeDock.bundleMap[slot.appName]
-            if bundleID then
-                app = hs.application.get(bundleID)
-            end
-        end
-
-        if not app then
-            logReconnect("失败 找不到应用 " .. slot.appName)
-            return nil
-        end
-
-        -- 微信主窗口：只认主标题 + 主实例；找不到就返回 nil，
-        -- 不用聊天/文章/小程序窗口兜底（否则会被部分匹配误连到 "WeChat (Window)"）
-        if isWeChatAppName(slot.appName) and isWeChatMainWindowTitle(slot.winTitle) then
-            local mainWin = findWeChatMainWindow()
-            if mainWin then
-                local newId = mainWin:id()
-                slot.win = mainWin
-                slot.winId = newId
-                slot.winTitle = mainWin:title() or slot.winTitle
-                logReconnect("微信主窗口 title=[" .. (mainWin:title() or "") .. "] newWinId=" .. tostring(newId))
-                return mainWin
-            end
-            logReconnect("微信主窗口不存在，不退回聊天/小程序窗口")
-            return nil
-        end
-
-        -- 获取应用的所有窗口
-        local windows = app:allWindows()
-        logReconnect("应用 " .. slot.appName .. " 找到 " .. #windows .. " 个窗口")
-
-        if #windows == 0 then
-            logReconnect("失败 应用 " .. slot.appName .. " 没有窗口")
-            return nil
-        end
-
-        local candidates = {}
-        local nonStandardCandidates = {}
-
-        -- 收集所有窗口（包括非标准窗口作为备选）
-        for _, win in ipairs(windows) do
-            local title = win:title() or ""
-            local id = win:id()
-            if win:isStandard() then
-                table.insert(candidates, {win = win, title = title, id = id, standard = true})
-                logReconnect("标准窗口 id=" .. tostring(id) .. " title=[" .. title .. "] matchWinId=" .. tostring(id == slot.winId))
-            else
-                table.insert(nonStandardCandidates, {win = win, title = title, id = id, standard = false})
-                logReconnect("非标准窗口 id=" .. tostring(id) .. " title=[" .. title .. "] matchWinId=" .. tostring(id == slot.winId))
-            end
-        end
-
-        -- 如果没有标准窗口，尝试使用非标准窗口（休眠后某些窗口可能暂时变成非标准）
-        if #candidates == 0 then
-            logReconnect("警告 应用 " .. slot.appName .. " 没有标准窗口，尝试使用非标准窗口")
-            if #nonStandardCandidates > 0 then
-                -- 优先使用有标题且 id ~= 0 的非标准窗口（更可能是有效窗口）
-                for _, cand in ipairs(nonStandardCandidates) do
-                    if cand.title ~= "" and cand.id and cand.id ~= 0 then
-                        table.insert(candidates, cand)
+    -- hs.window.get 每次都会调用 allWindows。同一批失联槽位只枚举一次，不跨异步回调缓存。
+    local function findWindow(id, batch)
+        if batch and hs.window.allWindows then
+            if not batch.byId then
+                local ok, windows = pcall(hs.window.allWindows)
+                batch.byId = {}
+                if ok then
+                    for _, candidate in ipairs(windows or {}) do
+                        local key = read(candidate, "id")
+                        if key then batch.byId[key] = candidate end
                     end
                 end
-                -- 其次使用有标题的（无论 id 是什么）
-                if #candidates == 0 then
-                    for _, cand in ipairs(nonStandardCandidates) do
-                        if cand.title ~= "" then
-                            table.insert(candidates, cand)
-                        end
-                    end
-                end
-                -- 如果没有有标题的，全部加入
-                if #candidates == 0 then
-                    candidates = nonStandardCandidates
-                end
             end
+            return batch.byId[id]
         end
+        local ok, win = pcall(hs.window.get, id)
+        if ok then return win end
+    end
 
-        if #candidates == 0 then
-            logReconnect("失败 应用 " .. slot.appName .. " 没有任何可用窗口")
-            return nil
+    -- 系统会回收窗口 ID。只有应用也吻合时，才能直接用重新查到的对象操作窗口。
+    function EdgeDock.windowById(appName, id, title, batch, bundleID)
+        if type(id) ~= "number" or id <= 0 then return nil end
+        local win = findWindow(id, batch)
+        if not win or read(win, "id") ~= id then return nil end
+        local owner = read(win, "application")
+        if not EdgeDock.matchesOwner(owner, appName, bundleID) then return nil end
+        if isWeChatAppName(appName) then
+            local current = read(win, "title")
+            if isWeChatMainWindowTitle(title) and (not bundleID or bundleID == EdgeDock.bundleMap.WeChat) then
+                if not current or current == ""
+                    or not isWeChatMainWindowTitle(current) then return nil end
+            elseif current ~= title then
+                -- 手动停靠的文章和聊天不能因同一应用复用了 ID 而变成主窗口。
+                return nil
+            end
+        elseif title and title ~= "" and read(win, "title") ~= title then
+            -- 同一进程也会复用 ID，只把所属应用交给调用者继续按原文档标题查找。
+            return nil, owner
         end
+        return win, owner
+    end
 
-        local targetWin = nil
+    function EdgeDock.isAssigned(id, except)
+        if not id or id <= 0 then return false end
+        for _, slot in pairs(EdgeDock.slots) do
+            if slot ~= except and slot.winId == id then return true end
+        end
+        return false
+    end
 
-        -- 匹配策略1: 优先通过 winId 匹配（窗口仍然存在且 ID 未变）
-        -- 这是休眠/唤醒后最常见的情况
-        -- 注意：winId=-1 是占位符，表示需要重新查找
-        if slot.winId and slot.winId ~= 0 and slot.winId ~= -1 then
-            for _, cand in ipairs(candidates) do
-                if cand.id == slot.winId then
-                    targetWin = cand.win
-                    logReconnect("成功（winId 匹配） " .. slot.appName .. " id=" .. tostring(slot.winId))
+    -- 同一批失联槽位往往属于同一个应用。每种身份只检查一次进程列表。
+    local function matchingApps(name, bundleID, batch)
+        local key = name .. "\0" .. (bundleID or "")
+        if batch.matches and batch.matches[key] then return batch.matches[key] end
+        if batch.apps == nil then
+            local ok, list = pcall(hs.application.runningApplications)
+            batch.apps = ok and type(list) == "table" and list or false
+        end
+        if not batch.apps then return end
+        local matches = {}
+        for _, app in ipairs(batch.apps) do
+            local matched = EdgeDock.matchesOwner(app, name, bundleID)
+            if matched then matches[#matches+1] = app
+            elseif matched == nil then matches.uncertain = true end
+        end
+        batch.matches = batch.matches or {}
+        batch.matches[key] = matches
+        return matches
+    end
+
+    -- 第三个返回值表示无法确认应用的身份，调用者不能当作应用已退出而清槽或拉起进程。
+    function EdgeDock.resolveApp(appName, winId, winTitle, batch, bundleID)
+        local win, owner = EdgeDock.windowById(appName, winId, winTitle, batch, bundleID)
+        if win then return owner, win end
+        local matches = matchingApps(appName, bundleID, batch or {})
+        if not matches then return nil, nil, true end
+        if #matches == 0 then return nil, nil, matches.uncertain end
+        if #matches == 1 then return matches[1] end
+        -- 多个实例都持有同名文档时，枚举顺序无法判断原窗口。微信主窗口另有专门选择逻辑。
+        if isWeChatAppName(appName) and isWeChatMainWindowTitle(winTitle)
+            and (not bundleID or bundleID == EdgeDock.bundleMap.WeChat) then return matches[1] end
+        if not winTitle or winTitle == "" then return nil, nil, true end
+        local selected
+        for _, app in ipairs(matches) do
+            local windows = read(app, "allWindows")
+            if not windows then return nil, nil, true end
+            for _, candidate in ipairs(windows) do
+                if read(candidate, "title") == winTitle then
+                    if selected then return nil, nil, true end
+                    selected = app
                     break
                 end
             end
-            if not targetWin then
-                logReconnect("winId=" .. tostring(slot.winId) .. " 没有匹配到任何候选窗口")
-            end
-        else
-            logReconnect("没有有效的 savedWinId （" .. tostring(slot.winId) .. "），跳过 winId 匹配")
         end
+        return selected, nil, not selected
+    end
 
-        -- 匹配策略2: 通过窗口标题匹配（ID 变化但标题相同）
-        -- 只在 winId 匹配失败且标题不为空时尝试
-        if not targetWin and slot.winTitle and slot.winTitle ~= "" then
-            local titleMatches = {}
-            for _, cand in ipairs(candidates) do
-                -- 完全匹配
-                if cand.title == slot.winTitle then
-                    table.insert(titleMatches, cand)
-                end
-            end
-
-            if #titleMatches == 1 then
-                -- 只有一个匹配，认为是同一个窗口（标题唯一）
-                targetWin = titleMatches[1].win
-                logReconnect("成功（标题唯一匹配） " .. slot.appName .. " title=[" .. slot.winTitle .. "]")
-            elseif #titleMatches > 1 then
-                -- 多个窗口有相同标题，无法确定哪个是原来的
-                -- 宁可不连接，也不要连错窗口
-                logReconnect("失败 有 " .. #titleMatches .. " 个窗口标题相同，无法确定原窗口 [" .. slot.winTitle .. "]")
-                return nil
-            else
-                -- 没有完全匹配，尝试部分匹配（休眠后标题可能变化，如 Weixin -> WeChat）
-                logReconnect("完全匹配失败，尝试部分匹配 savedTitle=[" .. slot.winTitle .. "]")
-                local partialMatches = {}
-                -- 微信搜索窗口等不应被部分匹配误选（只放实际观察到的标题）
-                local searchTitles = { ["WeChat (Window)"] = true }
-                for _, cand in ipairs(candidates) do
-                    -- 跳过已知的搜索/辅助窗口
-                    if not searchTitles[cand.title] then
-                        -- 部分匹配：保存的标题包含在候选标题中，或候选标题包含在保存的标题中
-                        -- 或者两者有共同的前缀/子串（至少3个字符）
-                        local savedLower = string.lower(slot.winTitle)
-                        local candLower = string.lower(cand.title)
-                        local isMatch = false
-
-                        -- 互相包含
-                        if string.find(candLower, savedLower, 1, true) or
-                           string.find(savedLower, candLower, 1, true) then
-                            isMatch = true
-                        end
-
-                        -- 或者应用名匹配（微信的特殊情况：Weixin/WeChat 都包含 Wei）
-                        if not isMatch and slot.appName then
-                            local appLower = string.lower(slot.appName)
-                            if string.find(candLower, appLower, 1, true) or
-                               string.find(appLower, candLower, 1, true) then
-                                isMatch = true
-                            end
-                        end
-
-                        if isMatch then
-                            table.insert(partialMatches, cand)
-                        end
+    -- 启动恢复只接受标准窗口，运行中重连还兼容休眠后的非标准窗口。
+    local function candidates(app, reconnect, batch)
+        if batch and batch.candidates and batch.candidates[app] then return batch.candidates[app] end
+        local result, bestRank = {}, 0
+        for _, win in ipairs(read(app, "allWindows") or {}) do
+            local standard = read(win, "isStandard")
+            if standard or (reconnect and standard == false) then
+                local id = read(win, "id")
+                local title = read(win, "title") or ""
+                if id and id > 0 then
+                    local rank = standard and 3 or (title ~= "" and 2 or 1)
+                    if rank > bestRank then bestRank, result = rank, {} end
+                    if rank == bestRank then
+                        result[#result+1] = {win=win, id=id, title=title}
                     end
                 end
-
-                if #partialMatches == 1 then
-                    targetWin = partialMatches[1].win
-                    logReconnect("成功（标题部分匹配） " .. slot.appName .. " saved=[" .. slot.winTitle .. "] found=[" .. partialMatches[1].title .. "]")
-                elseif #partialMatches > 1 then
-                    logReconnect("部分匹配也有多个结果，放弃匹配")
-                else
-                    logReconnect("标题匹配失败 没有窗口标题匹配 [" .. slot.winTitle .. "]")
-                end
-            end
-        elseif not targetWin then
-            logReconnect("跳过标题匹配 savedTitle=" .. tostring(slot.winTitle))
-        end
-
-        -- 匹配策略3: 如果应用只有一个窗口且原窗口没有标题
-        -- 这种情况比较少见，需要谨慎处理
-        if not targetWin and (not slot.winTitle or slot.winTitle == "") then
-            if #candidates == 1 then
-                targetWin = candidates[1].win
-                logReconnect("成功（单窗口无标题） " .. slot.appName)
-            else
-                logReconnect("失败 应用有 " .. #candidates .. " 个窗口且原窗口无标题，无法确定")
-                return nil
             end
         end
-
-        if targetWin then
-            local newId = targetWin:id()
-            slot.win = targetWin
-            slot.winId = newId
-            logReconnect("最终成功 app=" .. slot.appName .. " newWinId=" .. tostring(newId))
-            return targetWin
+        if batch then
+            batch.candidates = batch.candidates or {}
+            batch.candidates[app] = result
         end
+        return result
+    end
 
-        logReconnect("最终失败 app=" .. slot.appName .. " savedTitle=" .. tostring(slot.winTitle))
-        return nil
+    local function selectWindow(item, app, reconnect, batch)
+        if EdgeDock.isMainWeChatSlot(item) then return findWeChatMainWindow() end
+        local list = candidates(app, reconnect, batch)
+        local title = item.winTitle or ""
+        local exact, exactCount = nil, 0
+        -- 只要重新绑定，换屏重排就可能移动新窗口。标题片段不能确认文档身份。
+        for _, c in ipairs(list) do
+            if c.id == item.winId and (c.title == title or title == "") then return c.win end
+            if title ~= "" and c.title == title then
+                exact, exactCount = c.win, exactCount + 1
+            end
+        end
+        if title == "" and #list == 1 then return list[1].win end
+        if exactCount == 1 then return exact end
+    end
+
+    function EdgeDock.matchWindow(item, app, reconnect, batch)
+        local win = selectWindow(item, app, reconnect, batch)
+        local id = read(win, "id")
+        if id and id > 0 and not EdgeDock.isAssigned(id, item) then return win, id end
+    end
+
+    function EdgeDock.tryReconnect(slot, resolvedApp, batch)
+        if not slot or not slot.appName then return nil end
+        -- 已按 ID 查找失败或 ID 无效，按标题选择同名实例即可。
+        local app = resolvedApp or EdgeDock.resolveApp(slot.appName, nil, slot.winTitle, batch, slot.bundleID)
+        if not app then return nil end
+        local win, id = EdgeDock.matchWindow(slot, app, true, batch)
+        if not win then return nil end
+        slot.win, slot.winId = win, id
+        slot.winTitle = read(win, "title") or slot.winTitle
+        logReconnect("已重连 %s id=%d", slot.appName, id)
+        return win
+    end
+
+    -- 定时器已按 ID 搜过一次时复用本轮结果（包括未找到），避免重复全量枚举。
+    function EdgeDock.validateSlot(slotIndex, resolvedApp, resolvedWin, batch)
+        local slot = EdgeDock.slots[slotIndex]
+        if not slot then return nil end
+        if not resolvedApp and EdgeDock.isSlotWindowAlive(slot) then return slot end
+        EdgeDock.cancelPointerTimers(slot)
+        local win = resolvedWin
+        if not resolvedApp then
+            resolvedApp, win = EdgeDock.resolveApp(slot.appName, slot.winId, slot.winTitle, batch, slot.bundleID)
+            if not resolvedApp then return end
+        end
+        if win and not EdgeDock.isAssigned(slot.winId, slot) then
+            local standard = read(win, "isStandard")
+            if standard then slot.win = win end
+            -- 休眠后可能暂时变成非标准窗口，保留记录，留待下一轮确认。
+            if standard ~= nil then return slot, standard end
+        end
+        if EdgeDock.tryReconnect(slot, resolvedApp, batch) then return slot, true end
+        logCheck("槽位 %d %s 暂时无法重新连接", slotIndex, slot.appName or "unknown")
     end
 end

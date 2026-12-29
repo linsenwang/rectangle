@@ -24,13 +24,34 @@ function M.new(cfg, onPress, recognizeDrawing)
         if active and active.mode == "draw" then return active.drawing.path() end
     end
 
+    local function pendingClickButton()
+        if active and active.captured and active.mode == "draw" and not path() then
+            return active.button
+        end
+    end
+
     local function needsTouchState()
-        return active ~= nil or cfg.threeFingerTap
+        return (active and active.mode ~= "cancel") or cfg.threeFingerTap
+    end
+
+    local function handedBack()
+        return active and active.mode == "cancel" and not active.captured
+    end
+
+    -- 先按事件类型和按键过滤，已交还系统的拖动无需再跨到 hs 读取坐标等信息。
+    local function needsMouseState(phase, button)
+        if phase == "down" then
+            -- 仅按下另一键时复核旧键是否仍按住，区分双键与丢失松键事件。
+            if handedBack() and active.button ~= button then return true, active.button end
+            return true
+        end
+        if not active then return phase == "drag" and cfg.drawings and button == cfg.drawButton end
+        return active.button == button and (phase == "up" or not handedBack())
     end
 
     local function classify(button, frame)
         local n = frame and frame.count or 0
-        if frame and (not frame.valid or n > 3) then return "pass" end
+        if frame and (not frame.valid or n > 3) then return "cancel" end
         if cfg.threeFingerPress and n == 3 and (button == 0 or button == 1) then
             return "press"
         end
@@ -84,11 +105,14 @@ function M.new(cfg, onPress, recognizeDrawing)
         local tapped, frame = pad.update(list, now, blocked, held ~= nil)
         if not frame then return false end
         local s = active
-        if not s then
-            if tapped then return false,"close" end
-            return false
+        -- 完整轻触期间没有按钮按下，也能确认先前交还系统的按键已松开。
+        if tapped and (not s or handedBack()) then
+            active = nil
+            return false,"close"
         end
+        if not s then return false end
         if blocked or not frame.valid or frame.count > 3 or s.liftAt then s.mode = "cancel" end
+        if s.mode == "cancel" then return false end
         -- 只允许从普通点击升级为绘图或按压，从未移动的绘图升级为按压。
         if now-s.at <= settleSeconds and held == s.button and not path() then
             local mode = classify(s.button, frame)
@@ -114,9 +138,9 @@ function M.new(cfg, onPress, recognizeDrawing)
         return false
     end
 
-    local function mouse(phase, button, now, pos, blocked)
+    local function mouse(phase, button, now, pos, blocked, previousHeld)
         if phase == "down" then
-            if active and active.liftAt then active = nil end
+            if active and (active.liftAt or (handedBack() and not previousHeld)) then active = nil end
             if active and active.button ~= button then
                 active.mode = "cancel"
                 return false
@@ -124,10 +148,10 @@ function M.new(cfg, onPress, recognizeDrawing)
             return begin(button, now, pos, blocked)
         end
         local s = active
-        if not s and phase == "drag" and button == cfg.drawButton and cfg.drawings and not blocked then
+        if not s and phase == "drag" and button == cfg.drawButton and cfg.drawings then
             -- 漏掉右键按下时，仍可从第一帧拖动恢复绘图。
             s = {button=button, at=now, start=pos, captured=false}
-            selectMode(s, "draw")
+            selectMode(s, blocked and "cancel" or "draw")
             active = s
         end
         if not s or s.button ~= button then return false end
@@ -138,9 +162,14 @@ function M.new(cfg, onPress, recognizeDrawing)
             if s.mode == "press" and (pos.x-s.start.x)^2 + (pos.y-s.start.y)^2 < 4^2 then
                 return true
             end
-            -- 拖移交还系统，后续松键也直接放行。
-            active = nil
-            if s.captured then return true,"restore" end
+            -- 交还系统后保留绘图键的取消状态到松键，否则下一帧会误走漏按下恢复。
+            local restore = s.captured
+            if button == cfg.drawButton and cfg.drawings then
+                s.mode, s.captured, s.drawing = "cancel", false, nil
+            else
+                active = nil
+            end
+            if restore then return true,"restore" end
             return false
         end
 
@@ -163,7 +192,7 @@ function M.new(cfg, onPress, recognizeDrawing)
     end
 
     return {mouse=mouse, touches=touches, scroll=scroll, path=path, reset=reset,
-        needsTouchState=needsTouchState}
+        needsTouchState=needsTouchState, needsMouseState=needsMouseState, pendingClickButton=pendingClickButton}
 end
 
 return M

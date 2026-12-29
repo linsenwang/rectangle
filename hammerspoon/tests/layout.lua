@@ -1,11 +1,12 @@
 -- lua tests/layout.lua。两套快捷键共用同一组模拟窗口，所有布局只保存在内存中。
 package.path = "./lib/?.lua;" .. package.path
 local function rect(x, y, w, h) return {x=x, y=y, w=w, h=h} end
-local nameReads = 0
+local nameReads, titleReads, frameReads, fullReads = 0, 0, 0, 0
 local function screen(id, bounds)
     return {
         id = function() return id end, name = function() nameReads = nameReads + 1 return "屏幕" .. id end,
         bounds = bounds, frame = function(self) return self.bounds end,
+        fullFrame = function(self) fullReads = fullReads + 1 return self.bounds end,
     }
 end
 local primary = screen(1, rect(0, 0, 1000, 800))
@@ -16,8 +17,8 @@ local function window(id, name, x)
     return {
         application = function() return app end, screen = function() return primary end,
         id = function() return id end, isStandard = function() return true end,
-        title = function(self) return self.label end, label = "同名",
-        frame = function(self) return self.bounds end, bounds = rect(x, 10, 300, 780),
+        title = function(self) titleReads = titleReads + 1 return self.label end, label = "同名",
+        frame = function(self) frameReads = frameReads + 1 return self.bounds end, bounds = rect(x, 10, 300, 780),
         setFrame = function(self, frame) self.bounds = frame self.writes = self.writes + 1 end,
         writes = 0,
     }
@@ -114,4 +115,80 @@ assert(windowReads == 1 and screenReads == 1)
 assert(a.bounds.x == 111 and b.bounds.x == 555 and b.bounds.y == 20 and b.bounds.h == 1600)
 assert(c.bounds.x == -800 and c.bounds.w == 800 and other.writes == 1 and docked.writes == 0)
 assert(require("layout_snapshot").restore({false, {}}, screens, "display") == 0 and windowReads == 1)
+
+-- 真实的 win:screen() 会再次读取窗口矩形。捕获时只读一遍，显示器布局
+-- 全部命中 ID 时无需再查窗口标题或屏幕名称。工作区仍必须校验标题。
+local snapshot = require("layout_snapshot")
+windows = {a, b, other, docked}
+hs.screen.find = function() return primary end
+for _, win in ipairs(windows) do
+    win.screen = function(self) return hs.screen.find(self:frame()) end
+end
+frameReads, screenReads, fullReads = 0, 0, 0
+local exact = snapshot.capture()
+assert(#exact == 3 and frameReads == 3 and screenReads == 1 and fullReads == 2)
+titleReads, nameReads = 0, 0
+assert(snapshot.restore(exact, screens, "display") == 3)
+assert(titleReads == 0 and nameReads == 0)
+b.label = "已改名"
+assert(snapshot.restore(exact, screens, "workspace") == 2 and titleReads == 3)
+assert(snapshot.restore(exact, screens, "display") == 3)
+
+-- 重复的 AX 记录不应占用下一扇同名窗口的名额。
+windows = {a, a, b}
+local unique = snapshot.capture()
+assert(#unique == 2 and unique[1].winId == 1 and unique[2].winId == 2)
+
+-- 生成显示器组合的键时只排序 ID，交叠面积相等仍按实际枚举顺序决定所属屏幕。
+local tie = window(20, "跨屏", -125)
+tie.bounds = rect(-125,100,300,100)
+screens, windows = {external, primary}, {tie, b}
+screenReads, fullReads = 0, 0
+keys.saveDisplay()
+assert(screenReads == 1 and fullReads == 2)
+assert(display["1_2"][1].screenId == 2 and display["1_2"][2].screenId == 1)
+screens = {primary, external}
+
+-- 捕获、匹配或写入时，单个窗口失联不影响其它窗口。
+local missing = window(99, "浏览器", 0)
+missing.application = function() error("AX 已失效") end
+windows = {missing, a, b}
+assert(WorkspaceLayout.save("部分可用") and #WorkspaceLayout.savedLayouts["部分可用"] == 2)
+assert(snapshot.restore(exact, screens, "display") == 2)
+local originalApp, appReads = a.application, 0
+a.application = function()
+    appReads = appReads + 1
+    if appReads > 1 then error("匹配后关闭") end
+    return originalApp()
+end
+local before = b.writes
+assert(snapshot.restore(exact, screens, "display") == 1 and b.writes == before + 1)
+a.application = originalApp
+
+-- 没读到有效快照时不覆盖旧文件。屏幕列表里失效的对象不影响其它屏幕。
+windows = {missing}
+assert(not WorkspaceLayout.save("办公") and files["/mock/layout_办公.json"] == saved)
+local savedDisplay = display["1_2"]
+keys.saveDisplay()
+assert(title:find("失败") and display["1_2"] == savedDisplay)
+windows = {a, b, other}
+local obsolete = screen(77)
+obsolete.frame = function() error("显示器已断开") end
+assert(snapshot.restore(exact, {obsolete, primary}, "display") == 3)
+assert(snapshot.restore(exact, {obsolete}, "display") == 0)
+local broken = {app="浏览器", title="同名", x=math.huge, y=0, w=400, h=300}
+assert(snapshot.restore({broken}, screens, "display") == 0)
+hs.window.allWindows = function() error("正在唤醒") end
+assert(not WorkspaceLayout.save("办公") and files["/mock/layout_办公.json"] == saved)
+assert(not WorkspaceLayout.restore("办公"))
+hs.window.allWindows = function() return {a, b} end
+hs.screen.allScreens = function() error("正在切换显示器") end
+assert(not WorkspaceLayout.restore("办公") and title:find("失败"))
+keys.saveDisplay()
+assert(title:find("失败") and display["1_2"] == savedDisplay)
+keys.restoreDisplay()
+assert(title:find("失败"))
+hs.screen.allScreens = function() return {primary, {id = function() return nil end}} end
+keys.saveDisplay()
+assert(title:find("失败") and not display["1_nil"])
 print("layout OK")

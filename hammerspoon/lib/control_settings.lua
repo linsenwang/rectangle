@@ -14,6 +14,13 @@ for _, k in ipairs({"excluded", "dock", "allowed"}) do
 end
 
 local fixedDock = copy(EdgeDockConfig.appRules)
+local function validDockField(field, value)
+    if field == "hoverDelay" or field == "hideDelay" then
+        return type(value) == "number" and value >= 0 and value < math.huge
+    end
+    return field == "autoReopen" and type(value) == "boolean"
+end
+
 local fixedList = VerificationCodeConfig.pasteAllowlist
 local function updateAllowlist()
     if fixedList ~= nil then return end
@@ -23,7 +30,14 @@ end
 
 AppExclusionsConfig.panelApps = saved.excluded
 for name, rule in pairs(saved.dock) do
-    if not fixedDock[name] and type(rule) == "table" then EdgeDockConfig.appRules[name] = rule end
+    -- 旧偏好可能只有部分字段可用。加载时不回写，也不把异常延迟交给鼠标回调。
+    if type(name) == "string" and not fixedDock[name] and type(rule) == "table" then
+        local valid = {}
+        for field, value in pairs(rule) do
+            if validDockField(field, value) then valid[field] = value end
+        end
+        if next(valid) then EdgeDockConfig.appRules[name] = valid end
+    end
 end
 updateAllowlist()
 
@@ -88,10 +102,8 @@ function M.change(app, msg)
     elseif (action == "dock" or action == "resetDock") and name and not fixedDock[dockName] then
         local rule
         if action == "dock" then
-            if field == "hoverDelay" or field == "hideDelay" then
-                if type(value) ~= "number" or not (value >= 0 and value < math.huge) then return false end
-            elseif field ~= "autoReopen" or type(value) ~= "boolean" then return false end
-            rule = copy(saved.dock[dockName] or {})
+            if not validDockField(field, value) then return false end
+            rule = copy(EdgeDockConfig.appRules[dockName])
             rule[field] = value
         end
         persist("dock", dockName, rule)

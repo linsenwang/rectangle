@@ -22,13 +22,9 @@ local function describe(snapshot)
     return snapshot.lidClosed and "合盖（无外接屏）" or "内置屏"
 end
 
-local function ready(self)
-    return self.started and not self:isManual() and not self.pendingReason and not self.wakeTimer
-end
-
 local function cancelRequest(self)
     local request = self.request
-    self.request, self.nextReason = nil, nil
+    self.request, self.nextReason, self.noScreens = nil, nil, nil
     -- 已启动的写入尽量中止。查询和共享的合盖检测只丢弃结果，等回调释放 busy。
     if request and request.write then pcall(request.write.terminate, request.write) end
 end
@@ -38,11 +34,11 @@ local function finish(self)
     self.busy, self.request = false, nil
     local reason = self.nextReason
     self.nextReason = nil
-    if reason and ready(self) then self:refresh(reason) end
+    if reason and self:isReady() then self:refresh(reason) end
 end
 
 local function apply(self, reason)
-    if not ready(self) then return end
+    if not self:isReady() then return end
     if self.busy then
         self.nextReason = reason
         return
@@ -50,7 +46,7 @@ local function apply(self, reason)
     local request = {}
     self.busy, self.request = true, request
     async.run(tool, {"status"}, function(code, out, err)
-        if self.request ~= request or not ready(self) then return finish(self) end
+        if self.request ~= request or not self:isReady() then return finish(self) end
         local actual = trim(out)
         if code ~= 0 or (actual ~= "on" and actual ~= "off") then
             log("读取 Night Shift 状态失败 " .. trim(err .. out))
@@ -60,7 +56,15 @@ local function apply(self, reason)
         reason = self.nextReason or reason
         self.nextReason = nil
         AutoPolicy.snapshotAsync(function(snapshot)
-            if self.request ~= request or self.nextReason or not ready(self) then return finish(self) end
+            if self.request ~= request or self.nextReason or not self:isReady() then return finish(self) end
+            if snapshot.screensAvailable == false then
+                -- 唤醒后若显示器枚举稍晚，补查一次即可，持续离线仍交给分钟轮询。
+                if not self.noScreens then self:debounced() end
+                self.noScreens = true
+                return finish(self)
+            end
+            self.noScreens = nil
+            if snapshot.lidKnown == false then return finish(self) end
             local want = snapshot.external and snapshot.lidClosed and "on" or "off"
             if want == actual then return finish(self) end
             request.write = async.run(tool, {want}, function(rc, result, detail)
@@ -83,10 +87,8 @@ local policy = AutoPolicy.new({
     poll = 60, -- Night Shift 自身的定时计划可能在两次屏幕事件之间改动状态。
     apply = apply,
     onManual = cancelRequest,
-    onStop = function(self)
-        self.pendingReason = nil
-        cancelRequest(self)
-    end,
+    onSleep = cancelRequest,
+    onStop = cancelRequest,
 })
 NightShift.policy = policy
 

@@ -6,6 +6,8 @@ local cfg = PerformanceConfig or {}
 local enabled = cfg.enabled == true
 local slowMs = tonumber(cfg.slowWindowMs) or 30
 if not (slowMs >= 0 and slowMs < math.huge) then slowMs = 30 end
+M.slowWindowMs = slowMs
+local revision = 0
 local clock = hs.timer.absoluteTime  -- 单调时钟，纳秒
 local groups = {module={}, shortcut={}, window={}, task={}, event={}}
 local sizes = {}
@@ -36,6 +38,7 @@ local function series(kind, name)
 end
 
 local function record(row, ms, ok)
+    revision = revision + 1
     row.lastMs = ms
     row.totalMs = row.totalMs + ms
     row.count = row.count + 1
@@ -48,7 +51,13 @@ function M.isEnabled()
     return enabled
 end
 
+-- 面板按版本请求更新，空闲时不复制、编码或传输整张统计表。
+function M.version()
+    return revision
+end
+
 function M.setEnabled(value)
+    if enabled ~= (value == true) then revision = revision + 1 end
     enabled = value == true
     if M.updateWindowHooks then M.updateWindowHooks() end
 end
@@ -82,6 +91,7 @@ function M.taskStarted(name)
     local row = series("task", name)
     if not row then return end
     row.running = row.running + 1
+    revision = revision + 1
     return {row=row, started=clock()}
 end
 
@@ -90,10 +100,12 @@ function M.taskFinished(token, ok)
     if not row then return end
     token.row = nil  -- 超时和正常退出回调可能先后到达
     row.running = row.running - 1
-    if enabled then record(row, (clock() - token.started) / 1e6, ok) end
+    if enabled then record(row, (clock() - token.started) / 1e6, ok)
+    else revision = revision + 1 end
 end
 
 function M.reset()
+    revision = revision + 1
     for kind, group in pairs(groups) do
         sizes[kind] = 0
         for name, row in pairs(group) do

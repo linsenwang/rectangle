@@ -80,6 +80,15 @@ tap.reset()
 tap.update(frame("began",2),0)
 tap.update({finger(3,"began")},0.13)
 assert(not finish())
+-- 非空帧给出此时全部触点。三次落指从未同时接触，不能拼成三指轻触。
+tap.reset()
+tap.update(frame("began",2),0)
+tap.update({finger(3,"began")},0.04)
+assert(not finish())
+-- 第四指的 began 丢失，移动帧仍足以取消本次轻触。
+start()
+tap.update(frame("stationary",4),0.04)
+assert(not finish())
 
 GestureConfig.threeFingerTap=false
 
@@ -121,11 +130,46 @@ sync()
 assert(listener.active)
 btt=true
 assert(not callback(mouse(T.rightMouseDown,1,0)))
+assert(not callback(mouse(T.rightMouseDragged,1,120)), "等待下次轮询时也要让 BTT 接管拖动")
 sync()
 assert(not listener.active)
 btt=false
 sync()
 assert(listener.active)
+-- BTT 在原位右键单击途中启动。既有按下需要配对，新的左键操作直接给 BTT。
+for _,detected in ipairs({"down","timer"}) do
+    assert(callback(mouse(T.rightMouseDown,1,100)))
+    btt=true
+    if detected=="timer" then sync() end
+    assert(not callback(mouse(T.leftMouseDown,0,90)))
+    assert(not callback(mouse(T.leftMouseUp,0,90)))
+    local paired,sequence=callback(mouse(T.rightMouseUp,1,100))
+    assert(paired and #sequence==2 and sequence[1]:getType()==T.rightMouseDown
+        and sequence[2]:getType()==T.rightMouseUp and not listener.active)
+    btt=false
+    sync()
+end
+-- 若先收到拖动，则把按下和第一帧拖动交还，后续松开自然放行。
+assert(callback(mouse(T.rightMouseDown,1,100)))
+btt=true
+sync()
+local restored,sequence=callback(mouse(T.rightMouseDragged,1,70))
+assert(restored and sequence[1]:getType()==T.rightMouseDown
+    and sequence[2]:getType()==T.rightMouseDragged)
+assert(not listener.active and not callback(mouse(T.rightMouseUp,1,70)))
+btt=false
+sync()
+-- 未收到匹配松开时，最多等到下一轮检查。已经开始绘图时不补发旧点击。
+for _,moved in ipairs({false,true}) do
+    assert(callback(mouse(T.rightMouseDown,1,100)))
+    if moved then assert(callback(mouse(T.rightMouseDragged,1,0))) end
+    btt=true
+    sync()
+    if not moved then sync() end
+    assert(not listener.active and not callback(mouse(T.rightMouseUp,1,100)))
+    btt=false
+    sync()
+end
 -- 无活动按压的普通移动不需要访问修饰键或左右键，但必须记住触点。
 local idle=mouse(T.gesture,0,0)
 idle.getFlags=nil
@@ -136,6 +180,9 @@ assert(callback(mouse(T.leftMouseUp,0,0)))
 idle.getTouches=function() return frame("ended",2) end
 assert(not callback(idle))
 assert(not callback({getType=function() return T.scrollWheel end}))
+local ignored={getType=function() return T.otherMouseDown end,
+    getProperty=function(_,key) assert(key==T.mouseEventButtonNumber) return 4 end}
+assert(not callback(ignored), "无关侧键无需读取事件时间或回放标识")
 assert(not callback(mouse(T.otherMouseDown,4,0)))
 assert(not callback(mouse(T.otherMouseDown,3,0)))
 GestureConfig.button3Right=true
@@ -168,6 +215,41 @@ end
 local function isClose(seq)
     return seq and #seq==2 and seq[1].key=="w" and seq[1].mods[1]=="cmd"
 end
+-- 只有新按下与已交还系统的按键冲突时才补查旧键。仍同时按住则取消本次操作。
+for _,held in ipairs({true,false}) do
+    local option=mouse(T.rightMouseDown,1,0)
+    option.getFlags=function() return {alt=true} end
+    assert(not callback(option))
+    assert(not callback(mouse(T.rightMouseDragged,1,10)))
+    touches(0,frame("began"),held and 1 or nil)
+    local down=mouse(T.leftMouseDown,0,0)
+    local checks=0
+    down.getButtonState=function(_,key)
+        assert(key==1)
+        checks=checks+1
+        return held
+    end
+    assert(callback(down)==(not held) and checks==1)
+    consumed,events=click(120,T.leftMouseUp)
+    if held then
+        assert(not consumed and not events)
+        assert(not callback(mouse(T.rightMouseDragged,1,80)))
+        assert(not callback(mouse(T.rightMouseUp,1,0)))
+    else
+        assert(consumed and isClose(events))
+    end
+    touches(160,frame("ended"))
+end
+-- 绘图键设为中键时也不能在仍按住中键的过程中匹配三指轻触。
+GestureConfig.drawButton,GestureConfig.threeFingerTap=2,true
+local middle=mouse(T.otherMouseDown,2,0)
+middle.getFlags=function() return {alt=true} end
+assert(not callback(middle))
+touches(0,frame("began"),2)
+assert(not touches(120,frame("ended"),2))
+touches(250,frame("began"))
+assert(isClose(touches(350,frame("ended"))))
+GestureConfig.drawButton,GestureConfig.threeFingerTap=1,false
 touches(0,frame("began"))
 assert(click(15,T.leftMouseDown))
 touches(16,frame("stationary"),0)
@@ -273,6 +355,10 @@ assert(consumed and isClose(events))
 touches(1660,frame("ended",2))
 assert(not click(1800,T.leftMouseDown))
 assert(not click(1810,T.leftMouseDragged,80))
+local ordinaryDrag={getType=function() return T.leftMouseDragged end}
+for i=1,100 do
+    assert(not callback(ordinaryDrag), "交还系统的普通拖动无需查询坐标或修饰键")
+end
 assert(not click(1850,T.leftMouseUp))
 
 -- 双指按下后第三指赶到，三指手势接管，不能留下未结束的绘图。
@@ -354,7 +440,11 @@ consumed,events=click(20860,T.leftMouseUp)
 assert(consumed and isClose(events))
 
 -- 蓝线只转换新增坐标，切换轨迹或清除后不能复用旧坐标。
-local writes,last=0
+local writes,last,expire=0
+hs.timer.doAfter=function(_,fn)
+    expire=fn
+    return {stop=function() expire=nil end}
+end
 local canvas=setmetatable({
     level=function(self) return self end, clickActivating=function() end,
     canvasMouseEvents=function() end, show=function() end, delete=function() end,
@@ -374,7 +464,25 @@ assert(writes==2 and last[1]==first and last[3].x==12)
 local replacement={{x=20,y=40},{x=30,y=60},{x=31,y=61}}
 trail.update(replacement,1.3)
 assert(writes==3 and last[1].x==10)
+local previousExpiry=expire
 trail.clear()
 trail.update(replacement,1.301)
 assert(writes==4)
+local latestExpiry=expire
+previousExpiry()
+assert(expire==latestExpiry,"已入队的旧超时不能清除新轨迹")
+latestExpiry()
+assert(not expire)
 trail.clear()
+
+-- 监听器意外停用后重新启用，不能把旧的半笔绘图与新的松键拼到一起。
+touches(20900,frame("ended"))
+assert(click(21000,T.rightMouseDown,120))
+assert(click(21100,T.rightMouseDragged,0))
+listener.active=false
+sync()
+consumed,events=click(21200,T.rightMouseUp,120)
+assert(listener.active and not consumed and not events)
+gestures.stop()
+sync()
+assert(not listener.active, "停止后排队中的 BTT 检查不能重开监听器")

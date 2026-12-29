@@ -34,7 +34,7 @@ _G.WindowAutoClose = M
 _G.AutoClose = M  -- 兼容原控制台接口
 
 local rules = {}       -- { key, idleSeconds, closeFullScreen }
-local states = {}      -- key -> { timer }
+local stopped = false
 local appWatcher = nil
 local windowFilter = nil
 
@@ -48,7 +48,6 @@ end
 
 local function buildRules()
     rules = {}
-    states = {}
 
     local apps = cfg().apps or {}
     for key, value in pairs(apps) do
@@ -64,33 +63,37 @@ local function buildRules()
         elseif type(value) == "table" then
             rule.idleSeconds = value.idleSeconds or DEFAULT_IDLE_SECONDS
             if value.closeFullScreen ~= nil then
-                rule.closeFullScreen = value.closeFullScreen
+                rule.closeFullScreen = value.closeFullScreen == true
             end
         else
-            log("忽略无效配置 " .. tostring(key))
             rule = nil
         end
 
-        if rule then
+        if rule and type(key) == "string" and key ~= "" and type(rule.idleSeconds) == "number"
+            and rule.idleSeconds >= 0 and rule.idleSeconds < math.huge then
             table.insert(rules, rule)
-            states[key] = { timer = nil }
+        else
+            log("忽略无效配置 " .. tostring(key))
         end
     end
 
     table.sort(rules, function(a, b) return a.key < b.key end)
 end
 
+-- AX 对象随时可能失效。保留 false 与「查不到」的区别，不能把查询失败当作后台或非全屏。
+local function read(obj, method)
+    if not obj or not obj[method] then return nil end
+    local ok, value = pcall(obj[method], obj)
+    if ok then return value end
+end
+
 -- 一个事件最多各读一次应用名和 bundle ID。过滤器只需要布尔值，首个匹配即可返回。
-local function matchApp(app, candidates, matches)
+local function matchApp(app, matches)
     if not app then return false end
-    local okBundle, bundleID = pcall(function() return app:bundleID() end)
-    local bundle = okBundle and bundleID and lower(bundleID)
+    local bundle = lower(read(app, "bundleID"))
     local name
-    for _, rule in ipairs(candidates) do
-        if bundle ~= rule.normalized and name == nil then
-            local ok, value = pcall(function() return app:name() end)
-            name = ok and value and lower(value) or false
-        end
+    for _, rule in ipairs(rules) do
+        if bundle ~= rule.normalized and not name then name = lower(read(app, "name")) end
         if bundle == rule.normalized or name == rule.normalized then
             if not matches then return true end
             matches[#matches + 1] = rule
@@ -99,166 +102,138 @@ local function matchApp(app, candidates, matches)
     return false
 end
 
--- 应用名 / bundle ID 都支持；返回匹配到的应用对象
-local function findApp(rule)
-    local ok, app = pcall(function() return hs.application.get(rule.key) end)
-    if ok and app then return app end
-
-    -- 大小写不一致的 bundle ID 等情况下，退回到运行中的应用里逐个匹配
-    local okApps, apps = pcall(function() return hs.application.runningApplications() end)
-    if not okApps then return nil end
-    local candidates = {rule}
-    for _, candidate in ipairs(apps) do
-        if matchApp(candidate, candidates) then return candidate end
-    end
-    return nil
-end
-
 local function matchingRules(app)
     local matched = {}
-    matchApp(app, rules, matched)
+    matchApp(app, matched)
     return matched
 end
 
-local function isFrontmost(app)
-    local ok, result = pcall(function() return app:isFrontmost() end)
-    return ok and result
+-- hs.application.get 也会按名称子串和窗口标题查找。关闭操作始终精确匹配，所有规则共用一次枚举。
+local function findApps()
+    local result = {}
+    local ok, apps = pcall(hs.application.runningApplications)
+    if not ok or not apps then return result end
+    for _, app in ipairs(apps) do
+        for _, rule in ipairs(matchingRules(app)) do
+            result[rule] = result[rule] or app
+        end
+    end
+    return result
 end
 
-local function windowCount(app)
-    local ok, windows = pcall(function() return app:allWindows() end)
-    return ok and #windows or 0
+local function hasWindows(app)
+    local windows = read(app, "allWindows")
+    return windows and #windows > 0
 end
 
 local function cancelClose(rule)
-    local state = states[rule.key]
-    if state and state.timer then
-        state.timer:stop()
-        state.timer = nil
-    end
+    local timer = rule.timer
+    if rule.pending then rule.pending.app = nil end
+    rule.pending, rule.timer = nil, nil
+    if timer then timer:stop() end
 end
 
-local function closeWindows(app, rule)
-    local ok, windows = pcall(function() return app:allWindows() end)
-    if not ok or not windows then return 0 end
-    local closed, failed, skippedFullScreen = 0, 0, 0
+local function closeWindows(app, rule, automatic)
+    local windows = read(app, "allWindows")
+    if not windows then return 0 end
+    local closed, failed, skipped = 0, 0, 0
 
     for _, win in ipairs(windows) do
-        local standard = false
-        pcall(function() standard = win:isStandard() end)
-
-        if standard then
-            local fullScreen = false
-            if not rule.closeFullScreen then
-                pcall(function() fullScreen = win:isFullScreen() end)
-            end
-
-            if fullScreen then
-                skippedFullScreen = skippedFullScreen + 1
+        if read(win, "isStandard") then
+            if not rule.closeFullScreen and read(win, "isFullScreen") ~= false then
+                skipped = skipped + 1
+            elseif automatic and read(app, "isFrontmost") ~= false then
+                -- 关闭上一扇窗口或弹出保存对话框，可能会让应用回到前台。
+                break
+            elseif read(win, "close") then
+                closed = closed + 1
             else
-                local ok, result = pcall(function() return win:close() end)
-                if ok and result then
-                    closed = closed + 1
-                else
-                    failed = failed + 1
-                end
+                failed = failed + 1
             end
         end
     end
-
-    if closed > 0 or failed > 0 or skippedFullScreen > 0 then
-        log("%s 关闭窗口 成功 %d 失败 %d 跳过全屏 %d", rule.key, closed, failed, skippedFullScreen)
+    if closed > 0 or failed > 0 or skipped > 0 then
+        log("%s 关闭窗口 成功 %d 失败 %d 跳过全屏或状态未知 %d", rule.key, closed, failed, skipped)
     end
     return closed
 end
 
--- 应用进入后台：挂一个一次性定时器，到点再确认一次状态后关闭
-local function scheduleClose(rule)
+-- 计时绑定到这一次进入后台的应用实例。即使旧计时器回调已排队，也不能关闭新进程的窗口。
+local function scheduleClose(rule, app)
     cancelClose(rule)
-
-    local state = states[rule.key]
-    state.timer = hs.timer.doAfter(rule.idleSeconds, function()
-        state.timer = nil
-
-        local app = findApp(rule)
-        if not app then return end          -- 已退出
-        if isFrontmost(app) then return end -- 期间又回到前台了
-        closeWindows(app, rule)
+    local pending = {app=app, pid=read(app, "pid")}
+    rule.pending = pending
+    rule.timer = hs.timer.doAfter(rule.idleSeconds, function()
+        if rule.pending ~= pending then return end
+        local target = pending.app
+        pending.app, rule.pending, rule.timer = nil, nil, nil
+        if target.isRunning and read(target, "isRunning") ~= true then return end
+        if read(target, "isFrontmost") ~= false then return end
+        closeWindows(target, rule, true)
     end)
 end
 
--- 应用进入后台，或没有窗口：按当前状态挂定时器 / 取消
-local function scheduleRule(rule, app)
-    if not app or windowCount(app) == 0 then
-        cancelClose(rule)
+local function settleRule(rule, app, deactivated)
+    -- deactivated 回调里 isFrontmost 可能还没翻转，到期时会再次确认。
+    if app and (deactivated or read(app, "isFrontmost") == false) and hasWindows(app) then
+        scheduleClose(rule, app)
     else
-        scheduleClose(rule)
-    end
-end
-
--- 应用在前台，或已经没有窗口：不需要关闭
-local function settleRule(rule, app)
-    if not app or isFrontmost(app) or windowCount(app) == 0 then
         cancelClose(rule)
-    else
-        scheduleClose(rule)
     end
 end
 
-local function handleAppEvent(eventType, appObj)
-    if not appObj then return end
-
-    local matched = matchingRules(appObj)
-    if #matched == 0 then return end
-
-    if eventType == hs.application.watcher.activated
-        or eventType == hs.application.watcher.unhidden then
-        for _, rule in ipairs(matched) do
-            settleRule(rule, appObj)
-        end
-
-    elseif eventType == hs.application.watcher.deactivated
-        or eventType == hs.application.watcher.hidden
-        or eventType == hs.application.watcher.launched then
-        -- deactivated 回调里 isFrontmost 可能还没翻转，这里不判断前台，
-        -- 直接挂定时器；到点时再确认一次，期间激活会被 activated 取消。
-        for _, rule in ipairs(matched) do
-            scheduleRule(rule, appObj)
-        end
-
-    elseif eventType == hs.application.watcher.terminated then
-        for _, rule in ipairs(matched) do
-            cancelClose(rule)
-        end
-    end
-end
-
-local function handleWindowTouched(win)
-    local ok, app = pcall(function() return win:application() end)
-    if not ok or not app then return end
-
-    for _, rule in ipairs(matchingRules(app)) do
-        settleRule(rule, app)
-    end
-end
-
-local function handleWindowDestroyed()
-    -- 窗口数量变化后，没有窗口的应用不需要继续等待关闭
+-- terminated 回调不保证能读到应用名或 bundle ID，只能依赖进程 ID。
+-- 销毁窗口时只检查所属应用；如果窗口已完全失联，再核对所有正在等待的进程。
+local function cancelApp(app, onlyIfEmpty)
+    if not app and not onlyIfEmpty then return end
+    local pid
     for _, rule in ipairs(rules) do
-        if states[rule.key].timer then
-            local app = findApp(rule)
-            if not app or windowCount(app) == 0 then cancelClose(rule) end
+        local pending = rule.pending
+        if pending then
+            local matched = not app or rawequal(pending.app, app)
+            if not matched and pid == nil then pid = read(app, "pid") or false end
+            if matched or (pid and pid == pending.pid) then
+                if not onlyIfEmpty or not hasWindows(pending.app) then cancelClose(rule) end
+            end
         end
     end
+end
+
+local function handleAppEvent(eventType, app)
+    if stopped or not app then return end
+    local events = hs.application.watcher
+    if eventType == events.activated or eventType == events.terminated then
+        cancelApp(app)
+    elseif eventType == events.deactivated or eventType == events.hidden
+        or eventType == events.launched or eventType == events.unhidden then
+        for _, rule in ipairs(matchingRules(app)) do
+            settleRule(rule, app, eventType == events.deactivated or eventType == events.hidden)
+        end
+    end
+end
+
+local function handleWindowFocused(win)
+    if not stopped then cancelApp(read(win, "application")) end
+end
+
+local function handleWindowCreated(win)
+    if stopped then return end
+    local app = read(win, "application")
+    for _, rule in ipairs(matchingRules(app)) do
+        if read(app, "isFrontmost") == false then scheduleClose(rule, app)
+        else cancelClose(rule) end
+    end
+end
+
+local function handleWindowDestroyed(win)
+    if not stopped then cancelApp(read(win, "application"), true) end
 end
 
 local function standardWindows(app)
     local windows = {}
-    for _, win in ipairs(app:allWindows()) do
-        local standard = false
-        pcall(function() standard = win:isStandard() end)
-        if standard then
-            table.insert(windows, { id = win:id(), title = win:title() })
+    for _, win in ipairs(read(app, "allWindows") or {}) do
+        if read(win, "isStandard") then
+            table.insert(windows, {id=read(win, "id"), title=read(win, "title")})
         end
     end
     return windows
@@ -266,16 +241,15 @@ end
 
 -- 供调试 / 手动触发
 function M.status()
-    local result = {}
+    local result, apps = {}, findApps()
     for _, rule in ipairs(rules) do
-        local app = findApp(rule)
-        local state = states[rule.key]
+        local app = apps[rule]
         table.insert(result, {
             app = rule.key,
             running = app ~= nil,
-            frontmost = app ~= nil and isFrontmost(app) or false,
+            frontmost = read(app, "isFrontmost") == true,
             idleLimit = rule.idleSeconds,
-            closeInSeconds = state.timer and state.timer:nextTrigger() or nil,
+            closeInSeconds = rule.timer and rule.timer:nextTrigger() or nil,
             windows = app and standardWindows(app) or {},
         })
     end
@@ -283,9 +257,10 @@ function M.status()
 end
 
 function M.closeNow(key)
+    local apps = findApps()
     for _, rule in ipairs(rules) do
         if not key or lower(rule.key) == lower(key) then
-            local app = findApp(rule)
+            local app = apps[rule]
             if app then
                 cancelClose(rule)
                 return closeWindows(app, rule)
@@ -296,6 +271,7 @@ function M.closeNow(key)
 end
 
 function M.stop()
+    stopped = true
     for _, rule in ipairs(rules) do
         cancelClose(rule)
     end
@@ -327,20 +303,20 @@ end)
 appWatcher:start()
 
 windowFilter = hs.window.filter.new(function(win)
-    local ok, app = pcall(function() return win:application() end)
-    return ok and matchApp(app, rules)
+    return not stopped and matchApp(read(win, "application"))
 end)
-windowFilter:subscribe(hs.window.filter.windowFocused, handleWindowTouched)
-windowFilter:subscribe(hs.window.filter.windowCreated, handleWindowTouched)
+windowFilter:subscribe(hs.window.filter.windowFocused, handleWindowFocused)
+windowFilter:subscribe(hs.window.filter.windowCreated, handleWindowCreated)
 windowFilter:subscribe(hs.window.filter.windowDestroyed, handleWindowDestroyed)
 
 -- 配置加载时已经在后台运行的应用：补挂一次定时器（仅初始化时检查一次，不是轮询）
+local apps = findApps()
 for _, rule in ipairs(rules) do
-    settleRule(rule, findApp(rule))
+    settleRule(rule, apps[rule])
 end
 
 local names = {}
 for _, rule in ipairs(rules) do
-    table.insert(names, string.format("%s=%ds", rule.key, rule.idleSeconds))
+    table.insert(names, string.format("%s=%gs", rule.key, rule.idleSeconds))
 end
 log("已启动 " .. table.concat(names, ", ") .. "（后台闲置后关闭窗口，不退出应用）")
