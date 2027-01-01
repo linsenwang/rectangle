@@ -70,6 +70,12 @@ loadModule("night_shift")                           -- Night Shift：外接屏 +
 loadModule("window_profile")                        -- 窗口布局属性：屏幕变化后按属性重排
 loadModule("capswriter")                            -- CapsWriter 录音控制（键盘、鼠标侧键和手柄）
 loadModule("input_gestures")                        -- 触控板三指点按和鼠标绘图
+-- 与 Ghostty 配置一起管理，未安装该配置时跳过。
+local codexInput = os.getenv("HOME") .. "/Downloads/ghostty/codex-input.lua"
+if hs.fs.attributes(codexInput, "mode") == "file" then
+    package.preload["ghostty_codex_input"] = function() return dofile(codexInput) end
+    loadModule("ghostty_codex_input")
+end
 loadModule("external_sync")                         -- 指定外置卷接入后备份资料、归档听写
 loadModule("notification_watch")                    -- 通知监听：签到通知自动执行脚本 / 信息验证码自动复制并粘贴
 loadModule("bluetooth_auto_on", "wifi_bluetooth")   -- 连上指定 Wi-Fi 或有线网络时打开蓝牙
